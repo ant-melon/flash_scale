@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package order;
+
+option go_package = "./order";
+
+message GetOrderReq {
+  string order_id = 1;
+}
+
+message GetOrderResp {
+  string order_id = 1;
+  string activity_id = 2;
+  string user_id = 3;
+  int32 quantity = 4;
+  int32 status = 5;
+  string created_at = 6;
+}
+
+service OrderQuery {
+  rpc GetOrder(GetOrderReq) returns (GetOrderResp);
+}

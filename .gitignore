@@ -1,0 +1,29 @@
+# 编译产物（Distroless 镜像用的本地交叉编译二进制，331M，绝对不能入库）
+.bin/
+
+# Go 测试与覆盖率产物
+*.test
+*.out
+coverage.out
+coverage.html
+
+# 本地环境变量 / 密钥（若将来改用 .env 注入凭据）
+.env
+.env.*
+*.local
+
+# IDE 与编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
+
+# 一次性验证脚本（此前端到端验证用过）
+verify_rpc_tmp.go

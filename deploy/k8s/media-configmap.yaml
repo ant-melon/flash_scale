@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: media-config
+  namespace: flash-sale
+data:
+  # 媒体侧独立配置，全部 MEDIA_ 前缀，与广告平台侧 AD_、秒杀侧隔离
+  MEDIA_GATEWAY_ADDR: ":8200"
+  MEDIA_ENGINE_TARGET: "dns:///adengine-svc.flash-sale.svc.cluster.local:9100"
+  MEDIA_DISCOVERY: "dns"
+  MEDIA_REDIS_ADDR: "redis-master:6379"
+  MEDIA_FREQ_LIMIT: "5"
+  MEDIA_FREQ_WINDOW_SEC: "3600"
+  MEDIA_BUDGET_MS: "80"
+  MEDIA_ID: "wallpaper"
+  ETCD_HOSTS: "etcd:2379"

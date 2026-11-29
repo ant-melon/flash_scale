@@ -1,0 +1,14 @@
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY .bin/seckill /seckill
+COPY .bin/order /order
+COPY .bin/gateway /gateway
+COPY .bin/orderquery /orderquery
+COPY .bin/adengine /adengine
+COPY .bin/adgateway /adgateway
+COPY .bin/adworker /adworker
+COPY .bin/mediagateway /mediagateway
+
+USER nonroot:nonroot
+EXPOSE 8080 8000 9000 9100 8100 8200
+ENTRYPOINT ["/seckill"]

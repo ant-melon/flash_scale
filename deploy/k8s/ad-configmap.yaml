@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ad-config
+  namespace: flash-sale
+data:
+  # 广告系统独立配置，全部 AD_ 前缀，与秒杀的 flash-sale-config 隔离
+  AD_GATEWAY_ADDR: ":8100"
+  AD_ENGINE_TARGET: "dns:///adengine-svc.flash-sale.svc.cluster.local:9100"
+  AD_REDIS_ADDR: "redis-master:6379"
+  AD_KAFKA_BROKERS: "kafka:9092"
+  AD_KAFKA_TOPIC: "ad.events"
+  AD_KAFKA_GROUP: "ad-worker"
+  AD_DEADLINE_MS: "80"
+  AD_FREQ_LIMIT: "3"
+  AD_FREQ_WINDOW_SEC: "3600"
+  AD_WORKER_NUM: "8"
+  AD_WORKER_QUEUE_SIZE: "80"
+  AD_DISCOVERY: "dns"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adengine-config
+  namespace: flash-sale
+data:
+  ad.yaml: |
+    Name: ad.rpc
+    ListenOn: 0.0.0.0:9100
+    RedisAddr: "redis-master:6379"
+    FreqWindowSec: 3600
+    FreqLimit: 3
+    KafkaBrokers:
+      - kafka:9092
+    KafkaTopic: "ad.events"

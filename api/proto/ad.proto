@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package ad;
+
+option go_package = "./ad";
+
+message DecideReq {
+  string slot_id = 1;
+  string user_id = 2;
+  int32 count = 3;
+}
+
+message Ad {
+  string ad_id = 1;
+  string title = 2;
+  string landing_url = 3;
+  int64 ecpm = 4;
+}
+
+message DecideResp {
+  repeated Ad ads = 1;
+  string trace_id = 2;
+}
+
+service AdEngine {
+  rpc Decide(DecideReq) returns (DecideResp);
+}

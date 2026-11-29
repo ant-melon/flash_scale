@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orderquery
+  namespace: flash-sale
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orderquery
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: orderquery
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: orderquery
+          image: flash-sale:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/orderquery"]
+          args: ["-f", "/etc/orderquery/order.yaml"]
+          ports:
+            - name: grpc
+              containerPort: 9000
+          volumeMounts:
+            - name: config
+              mountPath: /etc/orderquery
+              readOnly: true
+          # gRPC 原生健康探针，K8s 靠它决定 Pod 是否进入 EndpointSlice
+          readinessProbe:
+            exec:
+              command: ["/bin/grpc_health_probe", "-addr=:9000"]
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/bin/grpc_health_probe", "-addr=:9000"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: orderquery-config

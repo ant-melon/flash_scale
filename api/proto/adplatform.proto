@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package adplatform;
+
+option go_package = "./adplatform";
+
+// AdPlatform 是广告平台对媒体侧暴露的统一契约。
+// 媒体侧只依赖本契约包，不依赖平台内部实现；将来接入其他平台只需替换实现。
+service AdPlatform {
+  // GetAd 请求一个广告位，平台返回竞价胜出的广告。
+  rpc GetAd(GetAdReq) returns (GetAdResp);
+  // ReportEvent 回传曝光/点击事件，作为平台计费与统计依据。
+  rpc ReportEvent(ReportEventReq) returns (ReportEventResp);
+}
+
+message Slot {
+  string slot_id = 1;  // 广告位标识，如 feed / banner
+  string user_id = 2;
+  int32  count   = 3;
+}
+
+message GetAdReq {
+  Slot   slot       = 1;
+  string media_id   = 2;  // 媒体标识，用于分账与频控维度
+  int32  timeout_ms = 3;  // 媒体侧剩余时延预算
+}
+
+message Creative {
+  string ad_id       = 1;
+  string title       = 2;
+  string image_url   = 3;  // 当前自研平台暂无素材字段，留空由媒体侧兜底
+  string landing_url = 4;
+  int64  ecpm        = 5;  // 千次曝光收益（分），媒体侧比价依据
+  string platform    = 6;  // 来源平台标识，多平台比价时必需
+}
+
+message GetAdResp {
+  repeated Creative creatives = 1;
+  string trace_id = 2;
+  string platform = 3;  // 主来源平台，便于对账
+}
+
+message ReportEventReq {
+  string event_id   = 1;  // 幂等键，由媒体侧生成且重试时复用
+  string ad_id      = 2;
+  string slot_id    = 3;
+  string user_id    = 4;
+  string event_type = 5;  // impression / click
+  string created_at = 6;
+  string media_id   = 7;
+}
+
+message ReportEventResp { bool accepted = 1; }

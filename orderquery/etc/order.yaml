@@ -1,0 +1,5 @@
+Name: order.rpc
+ListenOn: 0.0.0.0:9000
+# 默认 DNS 模式：服务端无需注册，K8s Headless Service / Compose DNS 自动维护 endpoint。
+# 想练 etcd 注册发现时改用 etc/order-etcd.yaml。
+MySQLDSN: "root:root@tcp(127.0.0.1:3306)/flash_sale?charset=utf8mb4&parseTime=true&loc=Local"

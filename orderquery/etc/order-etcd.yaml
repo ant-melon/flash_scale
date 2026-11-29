@@ -1,0 +1,9 @@
+Name: order.rpc
+ListenOn: 0.0.0.0:9000
+# etcd 模式：服务启动写入带租约的 key，优雅退出时主动删除。
+# 启动方式：orderquery -f etc/order-etcd.yaml
+Etcd:
+  Hosts:
+  - 127.0.0.1:2379
+  Key: order.rpc
+MySQLDSN: "root:root@tcp(127.0.0.1:3306)/flash_sale?charset=utf8mb4&parseTime=true&loc=Local"

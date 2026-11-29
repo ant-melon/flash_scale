@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: seckill
+  namespace: flash-sale
+spec:
+  selector:
+    app: seckill
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+  type: ClusterIP
+---
+# Headless Service：不分配 ClusterIP，CoreDNS 直接返回后端 Pod IP 列表。
+# 客户端 go-zrpc 用 P2C+EWMA 在这些 IP 间选实例，无需 etcd 注册中心。
+apiVersion: v1
+kind: Service
+metadata:
+  name: orderquery-svc
+  namespace: flash-sale
+spec:
+  clusterIP: None
+  selector:
+    app: orderquery
+  ports:
+    - name: grpc
+      port: 9000
+      targetPort: grpc

@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orderquery-config
+  namespace: flash-sale
+data:
+  order.yaml: |
+    Name: order.rpc
+    ListenOn: 0.0.0.0:9000
+    MySQLDSN: "root:root@tcp(mysql:3306)/flash_sale?charset=utf8mb4&parseTime=true&loc=Local"

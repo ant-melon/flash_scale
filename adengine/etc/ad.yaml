@@ -1,0 +1,9 @@
+Name: ad.rpc
+ListenOn: 0.0.0.0:9100
+# DNS 默认模式：K8s Headless Service / Compose DNS 自动维护 endpoint，服务端零注册。
+RedisAddr: "127.0.0.1:6379"
+FreqWindowSec: 3600
+FreqLimit: 3
+KafkaBrokers:
+  - 127.0.0.1:9092
+KafkaTopic: "ad.events"

@@ -1,0 +1,10 @@
+Name: ad.rpc
+ListenOn: 0.0.0.0:9100
+# etcd 模式：本地学习服务注册与发现时用。
+Etcd:
+  Hosts:
+  - 127.0.0.1:2379
+  Key: ad.rpc
+RedisAddr: "127.0.0.1:6379"
+FreqWindowSec: 3600
+FreqLimit: 3

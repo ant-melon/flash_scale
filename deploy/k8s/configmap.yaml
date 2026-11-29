@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flash-sale-config
+  namespace: flash-sale
+data:
+  REDIS_ADDR: "redis-master:6379"
+  KAFKA_BROKERS: "kafka:9092"
+  KAFKA_TOPIC: "seckill.orders"
+  KAFKA_GROUP: "order-worker"
+  RATE_LIMIT: "1000"
+  BURST: "2000"
+  WORKER_NUM: "16"
+  WORKER_QUEUE_SIZE: "160"
+  # 服务发现：默认 DNS，走 Headless Service 的 A 记录 + P2C 负载均衡
+  ORDER_QUERY_DISCOVERY: "dns"
+  ORDER_QUERY_TARGET: "dns:///orderquery-svc.flash-sale.svc.cluster.local:9000"
+  ETCD_HOSTS: "etcd-client.flash-sale.svc.cluster.local:2379"

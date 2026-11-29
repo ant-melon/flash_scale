@@ -1,0 +1,9 @@
+.git
+.github
+.githooks
+.workbuddy
+*.log
+*.html
+deploy/k8s
+deploy/docker-compose.yml
+deploy/docker/Dockerfile.runtime
