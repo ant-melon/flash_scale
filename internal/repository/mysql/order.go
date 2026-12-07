@@ -50,6 +50,7 @@ func (r *Repo) CreateOrder(ctx context.Context, o Order) error {
 		o.ID, o.ActivityID, o.UserID, o.Quantity, o.Status, o.CreatedAt)
 	if err != nil {
 		var mysqlErr *mysql.MySQLError
+		// 1062 错误码表示唯一键冲突，视为插入成功。
 		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
 			return nil
 		}

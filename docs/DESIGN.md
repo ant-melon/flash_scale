@@ -5,10 +5,11 @@
 > 原则：**核心并发原理全部原生手写，go-zero 只用在微服务通信层**，保证每一行关键代码都可追、可改、可测。
 > 当前版本：Go 1.27.4 / go-zero v1.11.0 / Redis 7 / Kafka 3.7 / MySQL 8.0 / etcd v3.5。
 >
-> **项目内含三套系统**，共用同一套项目框架（module、Makefile、Docker/CI 约定与通用 pkg 工具），端口、配置前缀、Redis key 全部隔离：
+> **项目内含四套系统**，共用同一套项目框架（module、Makefile、Docker/CI 约定与通用 pkg 工具），端口、配置前缀、Redis key 全部隔离：
 > - **系统一 · 秒杀系统**：练「正确性与异步化」——原子扣减、削峰、幂等落库。
 > - **系统二 · 广告平台侧**：练「低延迟与降级」——时延预算、兜底降级、频控、预算 pacing、异步计数。
 > - **系统三 · 媒体侧**：练「跨服务边界与统一契约」——gRPC 契约、服务发现、两侧频控分离、幂等回传、可插拔平台接缝。
+> - **系统四 · 游戏域**：练「游戏抽奖的正确性与可审计」——加权随机 + 保底原子判定、库存一致性、可重放 seed、连开幂等键设计。
 
 ---
 
@@ -29,7 +30,7 @@
 
 完整架构图见 [architecture.svg](./architecture.svg)。
 
-六条请求链路：
+八条请求链路：
 
 - **链路 A（抢购，全原生）**：`gateway:8000` → 反向代理 → `seckill:8080` → Redis Lua 原子扣减 → Kafka 生产 → `order` 消费者 → Worker Pool → MySQL 落库。
 - **链路 B（查询，go-zero）**：`gateway:8000` → zrpc 客户端（服务发现）→ `orderquery:9000` → MySQL 查询 → gRPC 状态码映射 → HTTP 响应。
@@ -37,6 +38,8 @@
 - **链路 D（平台侧事件）**：`adgateway` → Kafka `ad.events` → `adworker` → MySQL 幂等落库与统计聚合。
 - **链路 E（媒体侧取广告）**：壁纸 App → `mediagateway:8200` → 体验频控 → `AdPlatform.GetAd` RPC → `adengine` → creatives / 兜底。
 - **链路 F（媒体侧事件回传）**：`mediagateway` → `AdPlatform.ReportEvent` RPC → Kafka `ad.events` → `adworker` → MySQL（event_id 幂等）。
+- **链路 G（游戏开箱）**：`gamegateway:8300` → 限流 + 80ms 预算 → `gameengine:9200.Draw` → Redis Lua 加权随机 + 保底 + 扣库存 → 返回奖品 + seed。
+- **链路 H（游戏发奖落库）**：每个开箱结果 → Kafka `game.draw` → `gameworker` → MySQL `game_draws`（draw_id + prize_seq 幂等）→ UPSERT `game_stats`。
 
 ### 服务清单
 
@@ -54,6 +57,9 @@
 | adengine | 9100 | go-zero zrpc Server（**双 service**） | `ad.AdEngine.Decide` 内部决策 + `adplatform.AdPlatform.GetAd/ReportEvent` 媒体契约 |
 | adworker | — | 原生 Kafka Consumer + Worker Pool | 广告事件幂等落库与统计聚合（平台侧/媒体侧事件共同下游） |
 | mediagateway | 8200 | 原生 `net/http` + zrpc 客户端 | 媒体侧入口：体验频控、80ms 预算、兜底、事件回传 |
+| gamegateway | 8300 | 原生 `net/http` + zrpc 客户端 | 游戏抽奖入口：限流、80ms 预算、开箱/保底查询、发奖事件 |
+| gameengine | 9200 | go-zero zrpc Server | 抽奖决策：`Draw` / `GetPity`，Lua 原子判定 |
+| gameworker | — | 原生 Kafka Consumer + Worker Pool | 开箱结果幂等落库与统计聚合 |
 
 ---
 
@@ -251,6 +257,78 @@ service AdPlatform {
 
 ---
 
+## 4.7 系统四 · 游戏域（抽奖/开箱）
+
+游戏行业的高并发与秒杀**同构但更强状态**：秒杀是弱状态（扣库存 + 发消息），游戏是强状态（玩家保底进度、奖品库存、概率公平性、可审计）。本系统把秒杀的「原子 + 削峰 + 幂等」骨架迁移到抽奖场景，并新增游戏特有的**概率判定、保底机制、随机可审计**。
+
+### 服务与链路
+
+| 服务 | 端口 | 形态 | 职责 |
+|---|---|---|---|
+| `gamegateway` | 8300 | 原生 `net/http` + zrpc 客户端 | 开箱入口：限流、80ms 预算、发奖事件 |
+| `gameengine` | 9200 | go-zero zrpc Server | 抽奖决策：`Draw` / `GetPity`，调 Lua 原子脚本 |
+| `gameworker` | — | 原生 Kafka Consumer + Worker Pool | 开箱结果幂等落库 + 统计聚合 |
+
+契约：`api/proto/game.proto` 定义 `GameEngine.Draw` / `GetPity`，消息含 `DrawResult`（奖品 + 是否触发保底）、`DrawResp`（结果列表 + draw_id + pity_count + **seed**）。
+
+### 核心：抽奖 Lua（`internal/game/repository/redis/draw.lua`）
+
+一次开箱的全部正确性都在一个 Lua 脚本里原子完成——**概率判定 + 保底 + 扣库存不可拆分**：
+
+```lua
+local force_rare = (pity + 1) >= threshold   -- 保底：连续未出高稀有达到阈值
+-- 构造候选池：过滤库存为 0；保底时只留 epic/legendary
+local roll = next_rand() % total             -- 加权随机，种子来自外部
+-- 扣库存 HINCRBY，出现负数则回补并流拍（防超发）
+-- 出高稀有清零 pity，否则 pity+1
+```
+
+**为什么随机种子从外部传入？** Redis Lua 没有原生 random。若用全局 INCR 做随机源，结果不可预测也不可复现。这里由 Go 侧 `crypto/rand` 生成 seed 传入 Lua，Lua 用确定性 LCG 消费，seed 随结果一路透传落库到 `game_draws.seed`——**给定 seed + 库存快照可完整重放**，满足游戏抽奖的审计要求（运营/玩家争议时可自证清白）。
+
+### 保底机制
+
+`game:pity:{pool}:{user}` 记录连续未出 epic/legendary 的次数。达到阈值（默认 10）时，下一次开箱强制从高稀有奖品中选，并把计数清零。`GET /api/game/pity` 可查询当前进度（前端展示「还差 N 抽必出」）。
+
+### 幂等键设计（一个真实踩坑）
+
+**初版唯一键是 `(draw_id, prize_id)`，连开 10 次只落库 4 条**——因为一次连开可能开出多个相同奖品（如 6 个金币），被唯一键错误合并，记录丢失、统计少计。
+
+修正为 **`(draw_id, prize_seq)`**：每条开箱结果带批次内序号（1..count），payload → worker → MySQL 全链路透传 `prize_seq`。重投相同 `(draw_id, prize_seq)` 的消息，`CreateDraw` 返回 `inserted=false`，不重复落库也不重复累加统计。
+
+> 已知限制：`game_draws` 插入与 `game_stats` 累加不在同一事务。若插入成功后统计 UPSERT 失败，整条消息重投时 `inserted=false` 会导致统计少计一次。生产环境应把两步包进事务，或用 outbox 模式。学习项目保留此简化并在文档中标注。
+
+### 游戏域配置（`GAME_` 前缀）
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `GAME_ADDR` | `:8300` | 网关端口 |
+| `GAME_ENGINE_DISCOVERY` | `dns` | `dns` / `etcd` / `static` 三模式 |
+| `GAME_ENGINE_TARGET` | `dns:///gameengine:9200` | DNS 目标 |
+| `GAME_DRAW_TOPIC` | `game.draw` | 发奖事件 topic |
+| `GAME_PITY_THRESHOLD` | `10` | 保底阈值（engine 侧奖池配置为准） |
+| `GAME_CONSUMER_GROUP` | `game-worker` | worker 消费组 |
+
+`REDIS_ADDR` / `KAFKA_BROKERS` / `MYSQL_DSN` / `RATE_LIMIT` / `WORKER_NUM` 复用通用环境变量（每个容器独立）。
+
+### 数据表
+
+- `game_draws`：`(draw_id, prize_seq)` 联合主键，含 `seed` 审计字段、`pity_triggered` 标记。
+- `game_stats`：`(pool_id, prize_id)` 主键，`total` / `pity_count` 聚合统计。
+
+建表脚本：`scripts/game_init.sql`（数据卷已存在时需手动执行，init 脚本不会重跑）。
+
+### 学习点小结
+
+| 主题 | 代码位置 |
+|---|---|
+| 加权随机 + 保底原子脚本 | `internal/game/repository/redis/draw.lua` |
+| 可审计随机种子 | `internal/game/repository/redis/client.go:newSeed`、`drawlogic.go` 透传 |
+| 奖品池配置化 | `game/pool.go`（`PrizeConfig` + `Pool`） |
+| 连开幂等键 | `internal/game/repository/mysql/draw.go`、`cmd/gamegateway/main.go` 的 `PrizeSeq` |
+| 三模式服务发现 | `cmd/gamegateway/main.go:newRPCClientConf` |
+
+---
+
 ## 5. 代码结构
 
 ```
@@ -258,15 +336,18 @@ flash_scale/
 ├── api/proto/
 │   ├── order.proto                # gRPC 契约（orderquery）
 │   ├── ad.proto                   # 平台内部契约（adengine.Decide）
-│   └── adplatform.proto           # 媒体侧统一契约（GetAd / ReportEvent）
-├── order/  ad/  adplatform/       # 生成的 pb / grpc 代码
+│   ├── adplatform.proto           # 媒体侧统一契约（GetAd / ReportEvent）
+│   └── game.proto                 # 游戏域契约（GameEngine.Draw / GetPity）
+├── order/  ad/  adplatform/  game/ # 生成的 pb / grpc 代码（game/pool.go 为手写奖品池）
 ├── cmd/
 │   ├── gateway/main.go            # 秒杀 HTTP 入口 + zrpc 客户端 + 三模式服务发现
 │   ├── seckill/main.go            # 秒杀 HTTP 服务装配
 │   ├── order/main.go              # 秒杀订单 Kafka 消费者 + Worker Pool + 落库
 │   ├── adgateway/main.go          # 平台对外 HTTP 入口：时延预算 + 降级兜底 + 事件上报
 │   ├── adworker/main.go           # 广告事件 Kafka 消费者 + 幂等落库
-│   └── mediagateway/main.go       # 媒体侧 HTTP 入口：体验频控 + 契约 gRPC + 兜底 + 回传
+│   ├── mediagateway/main.go       # 媒体侧 HTTP 入口：体验频控 + 契约 gRPC + 兜底 + 回传
+│   ├── gamegateway/main.go        # 游戏开箱入口：限流 + 80ms 预算 + 发奖事件
+│   └── gameworker/main.go         # 开箱结果 Kafka 消费者 + 幂等落库 + 统计
 ├── internal/
 │   ├── config/config.go           # 秒杀系统环境变量配置（无前缀）
 │   ├── handler/seckill.go         # 秒杀 HTTP 参数校验与错误码映射
@@ -277,6 +358,9 @@ flash_scale/
 │   ├── ad/repository/mysql/       # 广告事件幂等落库 + 统计聚合
 │   ├── media/config/config.go     # 媒体侧配置（MEDIA_ 前缀）
 │   ├── media/repository/redis/    # 媒体侧体验频控（media:freq:*）
+│   ├── game/config/config.go      # 游戏域配置（GAME_ 前缀）
+│   ├── game/repository/redis/     # 抽奖 draw.lua + 可审计 seed + 库存
+│   ├── game/repository/mysql/     # 开箱记录幂等落库 + 统计聚合
 │   └── pkg/                       # 共用无状态工具：limiter / kafka / workerpool / metrics / response
 ├── orderquery/                    # goctl 生成的订单查询 zrpc 服务骨架
 ├── adengine/                      # goctl 生成的广告决策 zrpc 服务骨架
@@ -286,18 +370,22 @@ flash_scale/
 │       ├── server/                # adengineserver.go + 手写 adplatformserver.go
 │       ├── logic/                 # DecideLogic（决策核心）+ 适配层测试
 │       └── svc/                   # ServiceContext（AdRepo + Kafka Producer）
+├── gameengine/                    # goctl 生成的抽奖 zrpc 服务骨架
+│   ├── game.go                    # 启动入口 + seed 奖池库存 + 环境变量覆盖
+│   ├── etc/{game.yaml,game-etcd.yaml}
+│   └── internal/{server,logic,svc,config}  # DrawLogic / GetPityLogic + newDrawID
 ├── deploy/
-│   ├── docker-compose.yml         # 12 个服务的本地编排
+│   ├── docker-compose.yml         # 15 个服务的本地编排（11 业务 + 4 基础设施）
 │   ├── docker/Dockerfile          # CI 多阶段构建（ghcr 用）
 │   ├── docker/Dockerfile.runtime  # 本地交叉编译 + distroless
-│   └── k8s/                       # 含 ad-* 与 media-service / media-configmap / media-deployment
-├── scripts/{init.sql,ad_init.sql} # 秒杀 / 广告建表
+│   └── k8s/                       # 含 ad-* / media-* / game-service / game-configmap / game-deployment
+├── scripts/{init.sql,ad_init.sql,game_init.sql} # 秒杀 / 广告 / 游戏建表
 ├── docs/
-│   ├── architecture.svg           # 三系统架构图
+│   ├── architecture.svg           # 四系统架构图
 │   ├── DESIGN.md                  # 本文档
 │   ├── MEDIA_SIDE_DESIGN.md       # 媒体侧设计方案（只讨论设计）
 │   └── MEDIA_SIDE_EXECUTION_PLAN.md # 阶段 1-3 文件级执行计划
-├── Makefile                       # 8 个二进制 build / bin / test / race / ci / precommit
+├── Makefile                       # 11 个二进制 build / bin / test / race / ci / precommit
 └── .github/workflows/ci.yml       # GitHub Actions
 ```
 
@@ -318,6 +406,19 @@ flash_scale/
 | `uk_activity_user` | UNIQUE(activity_id, user_id) | 幂等约束：同一活动同一用户只能一单 |
 | `idx_created_at` | INDEX(created_at) | 按时间范围查询 |
 
+### game_draws / game_stats 表（游戏域）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `game_draws.draw_id` | VARCHAR(64) PK 之一 | 开箱批次 ID |
+| `game_draws.prize_seq` | INT PK 之一 | 批次内序号（1..count），与 draw_id 构成幂等键 |
+| `game_draws.prize_id` / `rarity` | VARCHAR | 中奖奖品与稀有度 |
+| `game_draws.pity_triggered` | TINYINT | 是否触发保底 |
+| `game_draws.seed` | BIGINT | 随机种子，可重放审计 |
+| `game_stats` | PK(pool_id, prize_id) | `total` / `pity_count` 聚合统计 |
+
+> 幂等键必须是 `(draw_id, prize_seq)` 而非 `(draw_id, prize_id)`——连开可能开出重复奖品，后者会错误合并（详见 4.7 节踩坑记录）。
+
 ### Redis key
 
 | Key | 类型 | 说明 |
@@ -328,8 +429,13 @@ flash_scale/
 | `ad:meta:{adID}` | Hash | 广告元数据（title/bid/ctr） |
 | `ad:freq:{uid}:{slot}` | String | 频控计数，带 TTL 滑动窗口 |
 | `ad:budget:{adID}` | String | 广告剩余预算（分） |
+| `media:freq:{uid}:{slot}` | String | 媒体侧体验频控 |
+| `game:pity:{pool}:{user}` | String | 游戏保底计数（连续未出高稀有次数） |
+| `game:stock:{pool}` | Hash | 游戏奖池库存，field=prize_id |
 
-三套系统的 key 前缀分别为 `seckill:`、`ad:` 与 `media:`，物理隔离、互不覆盖。媒体侧只写 `media:freq:*`，不直接访问平台侧 key。
+四套系统的 key 前缀分别为 `seckill:`、`ad:`、`media:` 与 `game:`，物理隔离、互不覆盖。媒体侧只写 `media:freq:*`，游戏域只写 `game:*`，不直接访问其它系统 key。
+
+游戏域的 `game:stock:{pool}` 由 gameengine 启动时用 `HSETNX` 幂等 seed（不覆盖运营调整），开箱时 Lua 用 `HINCRBY` 原子扣减，出现负数说明并发异常则回补并流拍。
 
 ---
 
@@ -360,15 +466,21 @@ go-zero 服务用 YAML（`orderquery/etc/order.yaml`），容器内通过 `MYSQL
 
 ### Docker Compose
 
-`deploy/docker-compose.yml` 定义 12 个服务（8 个业务服务 + redis/mysql/kafka/etcd 基础设施）。MySQL 对外固定 **3306**（被占用时停止占用进程/容器，只 stop 不删除）。镜像使用本地交叉编译产物 + distroless runtime（`deploy/docker/Dockerfile.runtime`）。
+`deploy/docker-compose.yml` 定义 15 个服务（11 个业务服务 + redis/mysql/kafka/etcd 基础设施）。MySQL 对外固定 **3306**（被占用时停止占用进程/容器，只 stop 不删除）。镜像使用本地交叉编译产物 + distroless runtime（`deploy/docker/Dockerfile.runtime`）。
 
 启动：`docker compose -f deploy/docker-compose.yml up -d --build`
 
-增量启动广告系统（不动秒杀容器）：`docker compose -f deploy/docker-compose.yml up -d --build adengine adgateway adworker`
+增量启动各系统（不动其它容器）：
+- 广告：`docker compose -f deploy/docker-compose.yml up -d --build adengine adgateway adworker`
+- 媒体侧：`... up -d --build adengine mediagateway`（adengine 需重启以注入 Kafka 配置）
+- 游戏域：`... up -d --build gameengine gamegateway gameworker`
 
-增量启动媒体侧：`docker compose -f deploy/docker-compose.yml up -d --build adengine mediagateway`（adengine 需重启以注入 Kafka 配置）
-
-> 注意：MySQL 数据卷已存在时，新加的 `ad_init.sql` 不会自动执行（init 脚本仅在空卷首次启动时运行）。对已有环境需手动补建广告表：`docker compose -f deploy/docker-compose.yml exec -T mysql mysql -uroot -proot flash_sale < scripts/ad_init.sql`。
+> 注意：MySQL 数据卷已存在时，新加的 `ad_init.sql` / `game_init.sql` 不会自动执行（init 脚本仅在空卷首次启动时运行）。对已有环境需手动补建：
+> ```
+> docker compose -f deploy/docker-compose.yml exec -T mysql mysql -uroot -proot flash_sale < scripts/ad_init.sql
+> docker compose -f deploy/docker-compose.yml exec -T mysql mysql -uroot -proot flash_sale < scripts/game_init.sql
+> ```
+> 若表结构变更（如游戏域幂等键从 `(draw_id, prize_id)` 改为 `(draw_id, prize_seq)`），需先 `DROP TABLE` 再重建。
 
 ### Kubernetes
 
@@ -380,6 +492,7 @@ go-zero 服务用 YAML（`orderquery/etc/order.yaml`），容器内通过 `MYSQL
 - `orderquery-configmap.yaml`：orderquery 的 YAML 配置
 - `ad-service.yaml` / `ad-configmap.yaml` / `ad-deployment.yaml`：**广告平台侧独立清单**，`adengine-svc` 同为 Headless Service，adgateway 用 `AD_ENGINE_TARGET=dns:///adengine-svc...:9100` 发现
 - `media-service.yaml` / `media-configmap.yaml` / `media-deployment.yaml`：**媒体侧独立清单**（ClusterIP + Deployment + HPA），`MEDIA_ENGINE_TARGET=dns:///adengine-svc...:9100`
+- `game-service.yaml` / `game-configmap.yaml` / `game-deployment.yaml`：**游戏域独立清单**，`gameengine-svc` 为 Headless Service，gamegateway 用 `GAME_ENGINE_TARGET=dns:///gameengine-svc...:9200` 发现；含 gameengine(3 副本) / gamegateway(2+HPA) / gameworker(2)
 - `hpa.yaml`：按 CPU 自动扩缩容
 - `ingress.yaml`：外部入口
 
@@ -388,7 +501,7 @@ go-zero 服务用 YAML（`orderquery/etc/order.yaml`），容器内通过 `MYSQL
 ### CI / 工程化
 
 - `.github/workflows/ci.yml`：setup-go(1.27.4) → `go vet` → `go test -race` → Buildx 构建并推送 GHCR。
-- `Makefile`：`make build` / `make bin`（交叉编译**八个**二进制到 `.bin/`）/ `make test` / `make race` / `make precommit` / `make install-hooks`，另有 `make run-adgateway/run-adengine/run-adworker/run-mediagateway` 单独启动服务。
+- `Makefile`：`make build` / `make bin`（交叉编译**十一个**二进制到 `.bin/`）/ `make test` / `make race` / `make precommit` / `make install-hooks`，另有 `make run-adgateway/run-adengine/run-adworker/run-mediagateway/run-gameengine/run-gamegateway/run-gameworker` 单独启动服务。
 - `.githooks/pre-commit`：提交前执行 `fmt-check` 与测试。
 
 ---
@@ -396,10 +509,11 @@ go-zero 服务用 YAML（`orderquery/etc/order.yaml`），容器内通过 `MYSQL
 ## 9. 可观测性
 
 - **健康检查**：各服务 `/healthz`；Compose 为 redis/mysql/etcd 配置 healthcheck。
-- **指标**：seckill / adgateway / mediagateway 都暴露 `/metrics`（`internal/pkg/observability/metrics.go`，工具包共用）。
+- **指标**：seckill / adgateway / mediagateway / gamegateway 都暴露 `/metrics`（`internal/pkg/observability/metrics.go`，工具包共用）。
 - **日志**：原生服务用 zap 结构化日志；go-zero 服务用 `logx.WithContext(ctx)` 保留链路上下文。
-- **链路追踪**：设置 `OTLP_ENDPOINT` 后 gateway / orderquery / adgateway / adengine / mediagateway 均启动 go-zero trace agent，采样率 1.0。
+- **链路追踪**：设置 `OTLP_ENDPOINT` 后 gateway / orderquery / adgateway / adengine / mediagateway / gameengine / gamegateway 均启动 go-zero trace agent，采样率 1.0。
 - **广告决策可观测**：`/api/ad` 与 `/api/media/ad` 响应都含 `trace_id`、`budget_ms`、`fallback`、`reason`（timeout / decision_error / no_candidate / freq_limit），便于观察降级。
+- **游戏抽奖可观测**：`/api/game/draw` 响应含 `draw_id`（幂等键）、`pity_count`（保底进度）、`seed`（审计种子）；`GET /api/game/pity` 可查当前保底进度。`game_draws.seed` 落库后可用同一 seed + 库存快照重放验证概率。
 
 ---
 
@@ -419,6 +533,10 @@ go-zero 服务用 YAML（`orderquery/etc/order.yaml`），容器内通过 `MYSQL
 | 媒体侧事件回传是同步 RPC | 回传耦合 adengine 可用性，超时即 500 | 演进为「本地 `media.events` Kafka + 批量 RPC 回传」，失败重试 + 幂等 |
 | 单平台时比价能力空转 | 只有一个 `self` 平台，聚合层暂未真正比价 | 加第二家平台 Adapter 后启用 `errgroup` 并行竞价 |
 | `image_url` 暂为空 | 现有 `ad.Ad` 无素材图字段，媒体侧用兜底 URL | 给 `Candidate`/`ad.Ad` 补字段并透传 |
+| 游戏开箱与统计非事务 | `game_draws` 插入成功后 `game_stats` UPSERT 失败，重投时 `inserted=false` 导致统计少计一次 | 两步包进事务，或 outbox 模式 |
+| 游戏奖品池硬编码 | 奖品配置在 `game/pool.go` 内存 map，改配置需重新编译 | 移到配置中心 / DB，支持热更新与运营后台 |
+| 游戏随机用 LCG | 线性同余生成器可重放审计，但不是密码学安全随机 | 若涉及真实资产，换 crypto 级可验证随机（VRF / 链上随机数） |
+| 游戏无每日限次/防刷 | 目前只有 IP 限流，未做玩家维度每日抽取上限 | 加 `game:daily:{pool}:{user}` 计数 Lua，与抽奖同脚本原子判定 |
 
 ---
 
@@ -449,6 +567,14 @@ go-zero 服务用 YAML（`orderquery/etc/order.yaml`），容器内通过 `MYSQL
 15. `cmd/mediagateway/main.go:decide` — 媒体侧体验频控与 80ms 预算如何短路 RPC，`writeFallback` 如何统一降级。
 16. `internal/media/repository/redis/frequency.lua` — 与广告侧 Lua 对照：同一段脚本，不同 key 前缀体现职责分离。
 17. 对照阅读：`adgateway` 直连 vs `mediagateway` 走契约，理解「加一层接口」的价值。
+
+**游戏域（概率、保底与可审计方向）：**
+
+18. `internal/game/repository/redis/draw.lua` — 加权随机 + 保底 + 扣库存的原子脚本，对照 `seckill.lua` 看「弱状态」与「强状态」的差异。
+19. `internal/game/repository/redis/client.go:newSeed` + `gameengine/internal/logic/drawlogic.go` — `crypto/rand` 种子如何一路透传到响应与 Kafka，理解「可审计随机」。
+20. `game/pool.go` + `cmd/gamegateway/main.go:draw` — 奖品池配置化、80ms 预算、逐个结果发奖事件（带 `PrizeSeq`）。
+21. `internal/game/repository/mysql/draw.go` + `cmd/gameworker/main.go` — 连开幂等键 `(draw_id, prize_seq)` 的设计，以及 `inserted` 返回值如何避免重复计数。
+22. 对照阅读：秒杀 `seckill.lua` vs 游戏 `draw.lua`——同样是 Redis 原子脚本，一个防超卖，一个保概率公平与可审计。
 
 ---
 
@@ -513,7 +639,39 @@ curl -X POST "http://127.0.0.1:8200/api/media/event" \
 
 # 停掉 adengine 验证媒体侧降级（reason="decision_error"，HTTP 200 + 兜底）
 # docker compose -f deploy/docker-compose.yml stop adengine
+
+# ===== 游戏域（独立端口 8300）=====
+# 查保底进度
+curl "http://127.0.0.1:8300/api/game/pity?pool_id=newbie-carnival&user_id=g1"
+
+# 开箱 1 次 / 连开 10 次（Lua 加权随机 + 保底，响应含 draw_id / pity_count / seed）
+curl -X POST "http://127.0.0.1:8300/api/game/draw" \
+  -H 'Content-Type: application/json' \
+  -d '{"pool_id":"newbie-carnival","user_id":"g1","count":1}'
+curl -X POST "http://127.0.0.1:8300/api/game/draw" \
+  -H 'Content-Type: application/json' \
+  -d '{"pool_id":"newbie-carnival","user_id":"g-batch","count":10}'
+
+# 验证保底：把 pity 顶到 9，下次必出 epic/legendary 且 pity_triggered=true
+docker compose -f deploy/docker-compose.yml exec -T redis redis-cli SET game:pity:newbie-carnival:g-pity 9
+curl -X POST "http://127.0.0.1:8300/api/game/draw" \
+  -H 'Content-Type: application/json' \
+  -d '{"pool_id":"newbie-carnival","user_id":"g-pity","count":1}'
+
+# 验证落库与统计（连开 10 次应落 10 条，统计 total 之和=10）
+docker compose -f deploy/docker-compose.yml exec -T mysql \
+  mysql -uroot -proot flash_sale -e "SELECT COUNT(*) FROM game_draws WHERE user_id='g-batch'; SELECT SUM(total) FROM game_stats;"
 ```
+
+### 游戏域验证结果（实际跑通）
+
+| 场景 | 结果 |
+|---|---|
+| `POST /api/game/draw` count=1 | 返回奖品 + `draw_id` + `pity_count` + `seed`，pity 正确累加 |
+| 连开 count=10 | 10 条结果，落库 **10 条**（修复了初版唯一键 bug），统计 total=10 |
+| 保底触发（pity=9） | 强制出 epic，`pity_triggered:true`，pity 清零 |
+| 幂等重投相同 `(draw_id, prize_seq)` | 落库条数不变（10→10），统计不重复 |
+| 随机可审计 | seed 从 crypto/rand → Lua → 响应 → Kafka → MySQL 全链路透传 |
 
 ### 媒体侧验证结果（实际跑通）
 

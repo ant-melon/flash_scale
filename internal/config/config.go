@@ -36,8 +36,8 @@ func Load() Config {
 		ConsumerGroup:   env("KAFKA_GROUP", "order-worker"),
 		RateLimit:       envInt("RATE_LIMIT", 1000),
 		Burst:           envInt("BURST", 2000),
-		WorkerNum:       envInt("WORKER_NUM", 16),
-		WorkerQueueSize: envInt("WORKER_QUEUE_SIZE", 160),
+		WorkerNum:       envInt("WORKER_NUM", 16),         // 最大工作协程
+		WorkerQueueSize: envInt("WORKER_QUEUE_SIZE", 160), // 等待队列长度
 		ShutdownTimeout: time.Duration(envInt("SHUTDOWN_TIMEOUT_SEC", 10)) * time.Second,
 	}
 }

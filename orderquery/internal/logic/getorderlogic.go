@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type GetOrderLogic struct {
+type GetOrderLogic struct { // 一个RPC方法对应一个Logic结构体
 	ctx    context.Context
 	svcCtx *svc.ServiceContext
 	logx.Logger

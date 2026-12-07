@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: game-config
+  namespace: flash-sale
+data:
+  # 游戏域独立配置，GAME_ 前缀，与秒杀/广告/媒体侧隔离
+  GAME_ADDR: ":8300"
+  GAME_ENGINE_DISCOVERY: "dns"
+  GAME_ENGINE_TARGET: "dns:///gameengine-svc.flash-sale.svc.cluster.local:9200"
+  GAME_DRAW_TOPIC: "game.draw"
+  GAME_CONSUMER_GROUP: "game-worker"
+  GAME_PITY_THRESHOLD: "10"
+  RATE_LIMIT: "1000"
+  BURST: "2000"
+  WORKER_NUM: "8"
+  ETCD_HOSTS: "etcd:2379"

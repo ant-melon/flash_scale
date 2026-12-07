@@ -8,7 +8,10 @@ COPY .bin/adengine /adengine
 COPY .bin/adgateway /adgateway
 COPY .bin/adworker /adworker
 COPY .bin/mediagateway /mediagateway
+COPY .bin/gameengine /gameengine
+COPY .bin/gamegateway /gamegateway
+COPY .bin/gameworker /gameworker
 
 USER nonroot:nonroot
-EXPOSE 8080 8000 9000 9100 8100 8200
+EXPOSE 8080 8000 9000 9100 8100 8200 9200 8300
 ENTRYPOINT ["/seckill"]

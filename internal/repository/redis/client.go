@@ -9,13 +9,19 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// go编译器指令，把同目录下的seckill.lua文件打包嵌入进二进制程序中。
+// 部署docker镜像时，不需要单独携带lua文件
+// 程序运行时直接从内存读取，不用读磁盘
+// embed.FS 是虚拟文件系统，可以ReadFile读取里面的资源
+// seckill.lua必须和这个go源码放在同一个目录，否则编译报错
+//
 //go:embed seckill.lua
 var luaFiles embed.FS
 
 // Repo 封装 Redis 客户端与预加载的 Lua 脚本。
 type Repo struct {
 	client *redis.Client
-	script *redis.Script
+	script *redis.Script // 支持预加载脚本到Redis
 }
 
 // New 建立 Redis 连接并做连通性检查。
@@ -25,15 +31,23 @@ func New(addr, password string) (*Repo, error) {
 		return nil, fmt.Errorf("read seckill.lua: %w", err)
 	}
 	client := redis.NewClient(&redis.Options{Addr: addr, Password: password})
+	// context.Background() 返回一个空的 Context。它永远不会被取消，没有值，也没有截止日期。它通常用于主函数、初始化和测试代码，并作为传入请求的顶级上下文。
+	// 用它来创建最顶层的context
 	if err := client.Ping(context.Background()).Err(); err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("ping redis: %w", err)
 	}
+	// redis.Script特性：第一层Run的时候，会自动把脚本上传到Redis，拿到sha；后续同脚本执行直接传sha，节省带宽
 	return &Repo{client: client, script: redis.NewScript(string(src))}, nil
 }
 
+// SecKill()和GetStock()实现了Service层的type StockStore interface 接口
 // SecKill 原子扣减库存，返回剩余库存或业务错误码（-1/-2）。
 func (r *Repo) SecKill(ctx context.Context, activityID, userID string, num int) (int64, error) {
+	// KEYS[1] = seckill:stock:{actId} 库存 key
+	// KEYS[2] = seckill:users:{actId} 用户限购集合 key
+	// ARGV[1] = userID 用户ID
+	// ARGV[2] = num 购买数量
 	res, err := r.script.Run(ctx, r.client,
 		[]string{stockKey(activityID), userKey(activityID)},
 		userID, num).Int64()
@@ -65,5 +79,8 @@ func (r *Repo) Close() error {
 	return r.client.Close()
 }
 
+// 活动剩余库存（string，存数字）
 func stockKey(id string) string { return "seckill:stock:" + id }
-func userKey(id string) string  { return "seckill:users:" + id }
+
+// 集合set，存放已经抢购过的userId，用来做单用户限购
+func userKey(id string) string { return "seckill:users:" + id }

@@ -10,13 +10,13 @@ import (
 type Resp struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
+	Data    any    `json:"data,omitempty"` // omitempty：如果Data是nil，序列化的时候不会出现这个字段
 }
 
 // JSON 写入 JSON 响应。
 func JSON(w http.ResponseWriter, status, code int, message string, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
+	w.WriteHeader(status) // http状态码
 	_ = json.NewEncoder(w).Encode(Resp{Code: code, Message: message, Data: data})
 }
 

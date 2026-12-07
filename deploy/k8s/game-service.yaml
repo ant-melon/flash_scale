@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gamegateway
+  namespace: flash-sale
+spec:
+  selector:
+    app: gamegateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gameengine-svc
+  namespace: flash-sale
+spec:
+  # Headless Service：A 记录返回全部 Pod IP，供 zrpc DNS 发现 + P2C 负载均衡
+  clusterIP: None
+  selector:
+    app: gameengine
+  ports:
+    - name: grpc
+      port: 9200
+      targetPort: grpc
