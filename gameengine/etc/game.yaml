@@ -1,0 +1,7 @@
+Name: game.rpc
+ListenOn: 0.0.0.0:9200
+Mode: dev
+RedisAddr: 127.0.0.1:6379
+
+# 默认 DNS 发现：K8s Headless Service / Compose 内置 DNS，服务端零注册。
+# 切 etcd 时用 etc/game-etcd.yaml（-f 指定）。

@@ -2,9 +2,13 @@ syntax = "proto3";
 
 package order;
 
+// 模块路径，生成的go文件会放在该路径下
 option go_package = "./order";
 
+// 请求消息：GetOrderReq，对应pb.go里的type GetOrderReq struct结构体
 message GetOrderReq {
+  // 字段变化，proto3核心，序列化靠这个编号，不是字段名
+  // 同一个消息内编号不能重复，一旦上线，编号不要随意更改
   string order_id = 1;
 }
 
@@ -17,6 +21,9 @@ message GetOrderResp {
   string created_at = 6;
 }
 
+// 定义服务，OrderQuery是服务名
+// 客户端、服务端都会根据这个定义生成代码
 service OrderQuery {
+  // 一元RPC，客户端发送请求，服务端返回响应
   rpc GetOrder(GetOrderReq) returns (GetOrderResp);
 }

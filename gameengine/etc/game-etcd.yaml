@@ -1,0 +1,10 @@
+Name: game.rpc
+ListenOn: 0.0.0.0:9200
+Mode: dev
+RedisAddr: 127.0.0.1:6379
+
+# etcd 注册示例：本地学习租约注册与 Watch 发现
+Etcd:
+  Hosts:
+  - 127.0.0.1:2379
+  Key: game.rpc

@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package game;
+
+option go_package = "./game";
+
+// DrawReq 一次开箱请求。用户身份由服务端信任，概率与保底全部服务端判定。
+message DrawReq {
+  string pool_id = 1;   // 奖池 ID，如 "newbie-carnival"
+  string user_id = 2;   // 玩家 ID
+  int32  count = 3;     // 连开次数，1~10
+}
+
+// Prize 中奖结果。
+message Prize {
+  string prize_id = 1;
+  string name = 2;
+  string rarity = 3;    // common / rare / epic / legendary
+}
+
+message DrawResult {
+  Prize prize = 1;
+  bool  pity_triggered = 2;  // 本次是否触发保底
+}
+
+message DrawResp {
+  repeated DrawResult results = 1;
+  string draw_id = 2;        // 本次开箱批次 ID，用于幂等发奖
+  int64  pity_count = 3;     // 当前连续未出高稀有的次数
+  int64  seed = 4;           // 随机种子，落库后可重放审计
+}
+
+// GetPityReq 查询玩家在某奖池的保底进度。
+message GetPityReq {
+  string pool_id = 1;
+  string user_id = 2;
+}
+
+message GetPityResp {
+  int64 pity_count = 1;
+  int64 threshold = 2;
+}
+
+service GameEngine {
+  rpc Draw(DrawReq) returns (DrawResp);
+  rpc GetPity(GetPityReq) returns (GetPityResp);
+}

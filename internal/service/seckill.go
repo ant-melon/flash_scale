@@ -17,26 +17,32 @@ var (
 	ErrDuplicated = errors.New("already purchased")
 )
 
+// 面向接口编程。依赖倒置原则。
 // StockStore 抽象库存存储，便于单元测试。
+// StockStore：库存操作抽象，底层实现是Redis（Lua脚本原子扣库存+幂等判断）；单元测试可以写mock实现，不用启动真实Redis
 type StockStore interface {
 	SecKill(ctx context.Context, activityID, userID string, num int) (int64, error)
 	GetStock(ctx context.Context, activityID string) (int64, error)
 }
 
 // Producer 抽象消息发送，便于单元测试。
+// 消息发送抽象，底层实现是Kafka；单元测试可以写mock实现，不用启动真实Kafka
 type Producer interface {
 	Send(ctx context.Context, topic string, key, value []byte) error
 }
 
 // SeckillService 编排库存扣减与异步下单。
 type SeckillService struct {
-	store    StockStore
-	producer Producer
-	topic    string
-	sf       singleflight.Group
+	store    StockStore // 库存实现（Redis）
+	producer Producer   // 消息生产者（Kafka）
+	topic    string     // 下单消息发到哪个Kafka主题
+	// 作用：同一个key在同一时间段内并发多次调用，只执行一次底层函数，所有
+	// 并发调用共享同一个返回结果，防止缓存击穿
+	sf singleflight.Group // 合并并发请求，防缓存击穿
 }
 
 // NewSeckillService 创建秒杀服务。
+// 构造函数，外部注入依赖，而不是内部new，方便mock和切换实现
 func NewSeckillService(store StockStore, producer Producer, topic string) *SeckillService {
 	return &SeckillService{store: store, producer: producer, topic: topic}
 }
@@ -46,6 +52,8 @@ func (s *SeckillService) SecKill(ctx context.Context, activityID, userID string,
 	if num <= 0 {
 		return "", fmt.Errorf("invalid quantity")
 	}
+	// 调用store.SecKill(Redis Lua脚本)原子做两件事
+	// 1、判断该用户是否已经抢购（幂等）2、判断库存是否充足，充足则扣减库存
 	remaining, err := s.store.SecKill(ctx, activityID, userID, num)
 	if err != nil {
 		return "", fmt.Errorf("deduct stock: %w", err)
@@ -60,6 +68,8 @@ func (s *SeckillService) SecKill(ctx context.Context, activityID, userID string,
 	orderID := uuid.NewString()
 	payload := fmt.Sprintf(`{"order_id":%q,"activity_id":%q,"user_id":%q,"quantity":%d}`,
 		orderID, activityID, userID, num)
+	// 发送下单消息到Kafka
+	//TODO：扣了库存但Kafka发送失败怎么办？事务消息
 	if err := s.producer.Send(ctx, s.topic, []byte(orderID), []byte(payload)); err != nil {
 		return "", fmt.Errorf("send order message: %w", err)
 	}
