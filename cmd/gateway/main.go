@@ -59,8 +59,8 @@ func main() {
 	rpcConf := newRPCClientConf()
 	rpcClient := zrpc.MustNewClient(rpcConf)
 	orderClient := order.NewOrderQueryClient(rpcClient.Conn())
-
-	proxy := httputil.NewSingleHostReverseProxy(upstream) // 反向代理到8080                          // 反向代理到8080
+	// 代理转发请求时，会在X-Forwarded-For头的末尾添加客户端IP，用于链路追踪
+	proxy := httputil.NewSingleHostReverseProxy(upstream)                          // 反向代理到8080                          // 反向代理到8080
 	lim := limiter.NewIPLimiter(rate.Limit(cfg.RateLimit), cfg.Burst, time.Minute) // 限流器
 	defer lim.Close()
 

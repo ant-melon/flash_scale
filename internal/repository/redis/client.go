@@ -26,10 +26,11 @@ type Repo struct {
 
 // New 建立 Redis 连接并做连通性检查。
 func New(addr, password string) (*Repo, error) {
-	src, err := luaFiles.ReadFile("seckill.lua")
+	src, err := luaFiles.ReadFile("seckill.lua") // 从编译进来的内容里读出脚本
 	if err != nil {
 		return nil, fmt.Errorf("read seckill.lua: %w", err)
 	}
+	// 创建客户端，这一步并不会真正建立连接，连接是在第一次使用时才建立的。所以下面要主动Ping一次
 	client := redis.NewClient(&redis.Options{Addr: addr, Password: password})
 	// context.Background() 返回一个空的 Context。它永远不会被取消，没有值，也没有截止日期。它通常用于主函数、初始化和测试代码，并作为传入请求的顶级上下文。
 	// 用它来创建最顶层的context
@@ -67,10 +68,14 @@ func (r *Repo) GetStock(ctx context.Context, activityID string) (int64, error) {
 }
 
 // InitStock 初始化活动库存。
+// 只在库存键不存在时写入：服务重启不会覆盖已经卖出过的库存。
 func (r *Repo) InitStock(ctx context.Context, activityID string, stock int) error {
-	if err := r.client.Set(ctx, stockKey(activityID), stock, 0).Err(); err != nil {
+	// SetNX = SET if Not eXists，键已存在时不做任何事，返回 false
+	ok, err := r.client.SetNX(ctx, stockKey(activityID), stock, 0).Result()
+	if err != nil {
 		return fmt.Errorf("init stock: %w", err)
 	}
+	_ = ok // true 表示写入成功，false 表示库存已存在、已跳过
 	return nil
 }
 

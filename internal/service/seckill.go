@@ -10,11 +10,16 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+// MaxQuantity 是单个请求允许购买的最大数量
+const MaxQuantity = 3
+
 var (
 	// ErrSoldOut 表示库存不足。
 	ErrSoldOut = errors.New("sold out")
 	// ErrDuplicated 表示用户已抢购过该活动。
 	ErrDuplicated = errors.New("already purchased")
+	// ErrTooMany 表示单个请求的购买数量超过上限
+	ErrTooMany = errors.New("too many items in one request")
 )
 
 // 面向接口编程。依赖倒置原则。
@@ -52,6 +57,10 @@ func (s *SeckillService) SecKill(ctx context.Context, activityID, userID string,
 	if num <= 0 {
 		return "", fmt.Errorf("invalid quantity")
 	}
+	// 上限检查必须放在调用Redis之前：不合法的请求不应该占用一次脚本执行
+	if num > MaxQuantity {
+		return "", ErrTooMany
+	}
 	// 调用store.SecKill(Redis Lua脚本)原子做两件事
 	// 1、判断该用户是否已经抢购（幂等）2、判断库存是否充足，充足则扣减库存
 	remaining, err := s.store.SecKill(ctx, activityID, userID, num)
@@ -69,21 +78,26 @@ func (s *SeckillService) SecKill(ctx context.Context, activityID, userID string,
 	payload := fmt.Sprintf(`{"order_id":%q,"activity_id":%q,"user_id":%q,"quantity":%d}`,
 		orderID, activityID, userID, num)
 	// 发送下单消息到Kafka
-	//TODO：扣了库存但Kafka发送失败怎么办？事务消息
+	//TODO：扣了库存但Kafka发送失败怎么办？事务消息。常见的三种解决方法
+	// 1、先把订单写进本地数据库的一张「待发送」表，和扣库存放在同一个数据库事务里，再由后台任务发送到Kafka。
+	// 2、使用支持事务的消息系统
+	// 3、定时对比Redis的扣减记录和数据库的订单，把缺的补上
 	if err := s.producer.Send(ctx, s.topic, []byte(orderID), []byte(payload)); err != nil {
 		return "", fmt.Errorf("send order message: %w", err)
 	}
 	return orderID, nil
 }
 
-// GetStock 用 singleflight 合并同一活动的并发库存查询，防止缓存击穿。
+// GetStock 用 singleflight 合并同一活动的并发库存查询。
 func (s *SeckillService) GetStock(ctx context.Context, activityID string) (int64, error) {
+	// Do的第一个参数是合并的依据，相同依据的并发调用只会有一个真正执行，其余的等它的结果
 	v, err, _ := s.sf.Do("stock:"+activityID, func() (any, error) {
 		return s.store.GetStock(ctx, activityID)
 	})
 	if err != nil {
 		return 0, fmt.Errorf("get stock: %w", err)
 	}
+	// Do返回的结果v是any类型
 	stock, ok := v.(int64)
 	if !ok {
 		return 0, fmt.Errorf("unexpected stock type %T", v)

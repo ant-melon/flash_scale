@@ -44,4 +44,3 @@ func TestClientIP_TrustedProxyUsesLastForwardedFor(t *testing.T) {
 		t.Fatalf("ClientIP() = %q, want 203.0.113.9", got)
 	}
 }
-

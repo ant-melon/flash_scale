@@ -22,6 +22,8 @@ type Config struct {
 	WorkerNum       int
 	WorkerQueueSize int
 	ShutdownTimeout time.Duration
+	ActivityID      string // 启动时要初始话库存的活动ID
+	InitStock       int    // 初始库存，0表示不初始化
 }
 
 // Load 从环境变量读取配置，缺失项使用本地开发默认值。
@@ -39,6 +41,8 @@ func Load() Config {
 		WorkerNum:       envInt("WORKER_NUM", 16),         // 最大工作协程
 		WorkerQueueSize: envInt("WORKER_QUEUE_SIZE", 160), // 等待队列长度
 		ShutdownTimeout: time.Duration(envInt("SHUTDOWN_TIMEOUT_SEC", 10)) * time.Second,
+		ActivityID:      env("ACTIVITY_ID", "sku-1"),
+		InitStock:       envInt("INIT_STOCK", 0),
 	}
 }
 
