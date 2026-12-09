@@ -60,7 +60,7 @@ func main() {
 	rpcClient := zrpc.MustNewClient(rpcConf)
 	orderClient := order.NewOrderQueryClient(rpcClient.Conn())
 
-	proxy := httputil.NewSingleHostReverseProxy(upstream)                          // 反向代理到8080
+	proxy := httputil.NewSingleHostReverseProxy(upstream) // 反向代理到8080                          // 反向代理到8080
 	lim := limiter.NewIPLimiter(rate.Limit(cfg.RateLimit), cfg.Burst, time.Minute) // 限流器
 	defer lim.Close()
 

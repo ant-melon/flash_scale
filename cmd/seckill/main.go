@@ -59,6 +59,8 @@ func main() {
 	// Prometheus指标接口，暴露监控数据：QPS、耗时、错误数、库存等，Prometheus定时拉取，Graphana画图
 	mux.Handle("GET /metrics", promhttp.Handler())
 	// observability.Metrics是自定义中间件，记录QPS、耗时、错误数
+	// 先过限流，再过指标，最后进业务
+	// TODO 被限流的请求不计入指标。修复方法；把两层顺序对调
 	mux.Handle("POST /api/seckill", lim.Middleware(observability.Metrics(handler.SecKill(svc))))
 	mux.Handle("GET /api/stock", observability.Metrics(handler.Stock(svc)))
 
