@@ -4,6 +4,7 @@ package limiter
 import (
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -98,21 +99,23 @@ func (l *IPLimiter) cleanup(interval time.Duration) {
 	}
 }
 
+// trustProxyHeaders 表示服务前面是否有会写入 X-Forwarded-For 的可信代理。
+// 默认关闭：只相信连接对端地址，客户端无法伪造。经 Ingress 等代理暴露时设 TRUST_PROXY=true。
+var trustProxyHeaders = os.Getenv("TRUST_PROXY") == "true"
+
+// ClientIP 提取客户端 IP。
+// 只有存在可信代理时才读取 X-Forwarded-For，并且只取最后一个：
+// 它由离服务最近的代理写入，前面的内容客户端可以伪造。
 // ClientIP 从 X-Forwarded-For / X-Real-IP 或 RemoteAddr 中提取客户端 IP。
 func ClientIP(r *http.Request) string {
-	// TODO 存在的问题：限流可以被绕过，因为X-Forwarded-For/X-Real-IP可以伪造，如果服务前面没有一个会覆盖这个头的可信代理，攻击者每次请求换一个假 IP，每次都能拿到一个新桶，限流形同虚设
-	// TODO 解决方案：在服务前面加一个可信代理，比如Nginx，由Nginx来覆盖这个头。或者直接用连接的真实对端地址
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// 取第一个IP（最原始客户端）；XFF格式：真实IP，代理1，代理2
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
+	if trustProxyHeaders {
+		// XFF是一个逗号分隔的链，每经过一个代理就追加一个IP
+	    parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+		    return last
 		}
-		return strings.TrimSpace(xff)
 	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
-	}
-	// 都没有就直接解析连接对端的地址。"1.2.3.4:5678"会被拆成主机和端口,_表示不需要端口
+	// 直接解析连接对端的地址。"1.2.3.4:5678"会被拆成主机和端口,_表示不需要端口
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

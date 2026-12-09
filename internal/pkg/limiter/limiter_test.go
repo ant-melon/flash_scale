@@ -30,3 +30,18 @@ func TestIPLimiter_SpoofedXFFCannotBypasses(t *testing.T) {
 		t.Fatal("伪造 X-Forwarded-For 后绕过了限流")
 	}
 }
+
+func TestClientIP_TrustedProxyUsesLastForwardedFor(t *testing.T) {
+	old := trustProxyHeaders
+	trustProxyHeaders = true
+	defer func() { trustProxyHeaders = old }()
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.5:54321"                              // 代理的地址
+	r.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.9") // 最后一个由代理写入
+
+	if got := ClientIP(r); got != "203.0.113.9" {
+		t.Fatalf("ClientIP() = %q, want 203.0.113.9", got)
+	}
+}
+
