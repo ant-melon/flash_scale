@@ -11,7 +11,7 @@ import (
 
 // Producer 是线程安全的同步生产者。
 type Producer struct {
-	// sarama原生的同步生产者（SyncProducer）
+	// sarama原生的同步生产者（SyncProducer）。不让业务代码直接依赖第三方库的类型
 	p sarama.SyncProducer
 }
 
@@ -38,7 +38,7 @@ func NewProducer(brokers []string) (*Producer, error) {
 
 // sarama原生的同步生产者（SyncProducer）的SendMessage本身不支持ctx，因此需要自己封装一层
 // Send 发送一条消息；key 决定分区，相同 key 落到同一分区以保证顺序。
-// 如果不需要消息有序，key传nil，默认轮询分区
+// 如果不需要消息有序，key传nil，随机选择分区
 func (p *Producer) Send(ctx context.Context, topic string, key, value []byte) error {
 	// 先检查ctx是否已经取消/超时
 	if err := ctx.Err(); err != nil {
@@ -50,7 +50,10 @@ func (p *Producer) Send(ctx context.Context, topic string, key, value []byte) er
 		Value: sarama.ByteEncoder(value),
 	}
 	// 同步发送：阻塞调用，直到拿到ack或者报错
+	// 返回值是分区号和偏移量
+	// 如果发送过程中上下文超时了，Send Message不会被中断，实际靠的是fg.Producer.Timeout配置的3秒超时
 	if _, _, err := p.p.SendMessage(msg); err != nil {
+		// %w把原始错误包进新错误里，上层仍然能用errors.Is判断错误类型
 		return fmt.Errorf("send message to %s: %w", topic, err)
 	}
 	return nil

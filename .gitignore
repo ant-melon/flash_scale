@@ -27,3 +27,6 @@ Thumbs.db
 
 # 一次性验证脚本（此前端到端验证用过）
 verify_rpc_tmp.go
+
+# 设计文档不入库（仅本地保留）
+docs/
