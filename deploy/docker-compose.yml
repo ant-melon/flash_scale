@@ -72,6 +72,8 @@ services:
       KAFKA_TOPIC: "seckill.orders"
       RATE_LIMIT: "1000"
       BURST: "2000"
+      ACTIVITY_ID: "sku-1"
+      INIT_STOCK: "100"
     ports:
       - "8080:8080"
     depends_on:

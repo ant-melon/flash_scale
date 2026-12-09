@@ -45,6 +45,7 @@ func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sara
 	for {
 		select {
 		// sess.Context().Done() 分区被回收（rebalance）的时候，这个ctx会取消，此时退出循环，停止消费当前分区
+		// 会话的上下文被取消时退出，触发取消的情况有两种：Kafka重新分配分区，或者程序收到退出信号
 		case <-sess.Context().Done():
 			return nil
 		// claim.Messages() 当前分配给这个消费者的分区消除channel，源源不断收到Kafka消息
@@ -52,7 +53,7 @@ func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sara
 			if !ok {
 				return nil
 			}
-			// 拷贝msg到局部变量，闭包坑！直接在goroutine里用循环的msg会捕获同一个循环变量，并发下数据错乱，必须拷贝
+			// 拷贝指针，m和msg指向的是同一条消息
 			m := msg
 			// 把消费任务丢进协程池，而不是直接go func()，避免goroutine泄露
 			// 好处：控制最大并发数，防止消息爆发瞬间无限创建goroutine，打满mysql连接
@@ -83,7 +84,7 @@ func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sara
 				// 告诉sarama，这条消息已经处理完成，后续消费者组会在合适时机提交offset到Kafka
 				// MarkMessage只是标记待提交，不是立刻提交offset；sarama消费者组会按配置定时批量提交offset，不是同步提交
 				sess.MarkMessage(m, "")
-			}); err != nil {
+			}); err != nil { // 协程池满了或者会话已结束，提交会失败，这时整个方法返回错误，客户端会重新开始一轮消费
 				return err
 			}
 		}
@@ -149,8 +150,9 @@ func main() {
 
 func consumerConfig() *sarama.Config {
 	cfg := sarama.NewConfig()
-	cfg.Version = sarama.V2_1_0_0
+	cfg.Version = sarama.V2_1_0_0 // 和Kafka服务器通信使用的协议版本
 	// 新消费者组第一次启动，只消费启动之后新产生的消息，不会从头消费历史积压消息
+	// OffsetNewest: 只消费启动之后新产生的消息
 	cfg.Consumer.Offsets.Initial = sarama.OffsetNewest
 	// 轮询分配策略，分区均匀分给组内消费者（对比range策略）
 	cfg.Consumer.Group.Rebalance.Strategy = sarama.BalanceStrategyRoundRobin

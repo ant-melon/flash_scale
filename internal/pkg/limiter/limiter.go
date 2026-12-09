@@ -110,9 +110,9 @@ var trustProxyHeaders = os.Getenv("TRUST_PROXY") == "true"
 func ClientIP(r *http.Request) string {
 	if trustProxyHeaders {
 		// XFF是一个逗号分隔的链，每经过一个代理就追加一个IP
-	    parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
 		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
-		    return last
+			return last
 		}
 	}
 	// 直接解析连接对端的地址。"1.2.3.4:5678"会被拆成主机和端口,_表示不需要端口

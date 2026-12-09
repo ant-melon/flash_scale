@@ -23,6 +23,7 @@ type seckillRequest struct {
 func SecKill(svc *service.SeckillService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req seckillRequest
+		// 把请求体解析成结构体
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			// json格式错误
 			response.Fail(w, http.StatusBadRequest, 400, "invalid json")
@@ -33,7 +34,7 @@ func SecKill(svc *service.SeckillService) http.HandlerFunc {
 			return
 		}
 
-		// 传入请求ctx（r.Context()）（非常重要：可以传递链路追踪、超时、取消信号等）
+		// 传入请求ctx（r.Context()）（非常重要：可以传递链路追踪、超时、取消信号（后面的Redis和Kafka操作能感知到）等）
 		orderID, err := svc.SecKill(r.Context(), req.ActivityID, req.UserID, req.Quantity)
 		switch {
 		case errors.Is(err, service.ErrSoldOut):
@@ -41,6 +42,9 @@ func SecKill(svc *service.SeckillService) http.HandlerFunc {
 			return
 		case errors.Is(err, service.ErrDuplicated):
 			response.Fail(w, http.StatusOK, -2, "already purchased")
+			return
+		case errors.Is(err, service.ErrTooMany):
+			response.Fail(w, http.StatusOK, -3, "too many items")
 			return
 		case err != nil:
 			response.Fail(w, http.StatusInternalServerError, 500, "internal error")
