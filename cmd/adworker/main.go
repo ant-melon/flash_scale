@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -15,7 +16,12 @@ import (
 
 	adconfig "flash-sale/internal/ad/config"
 	admysql "flash-sale/internal/ad/repository/mysql"
-	"flash-sale/internal/pkg/workerpool"
+	"flash-sale/internal/pkg/retry"
+)
+
+const (
+	writeAttempts = 3
+	writeBackoff  = 100 * time.Millisecond
 )
 
 type adEvent struct {
@@ -29,14 +35,15 @@ type adEvent struct {
 
 type groupHandler struct {
 	repo   *admysql.Repo
-	pool   *workerpool.Pool
 	logger *zap.Logger
 }
 
 func (h *groupHandler) Setup(_ sarama.ConsumerGroupSession) error   { return nil }
 func (h *groupHandler) Cleanup(_ sarama.ConsumerGroupSession) error { return nil }
 
-// ConsumeClaim 提交落库任务到 Worker Pool；只有幂等写入成功才标记 offset。
+// ConsumeClaim 同步顺序处理：只有幂等写入成功才标记 offset。
+// 不用 worker pool 的原因见 cmd/order/main.go：并发落库会让失败消息被后续
+// 成功的 MarkMessage 越过，造成永久丢失。并发由多分区提供。
 func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for {
 		select {
@@ -46,31 +53,40 @@ func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sara
 			if !ok {
 				return nil
 			}
-			m := msg
-			if err := h.pool.Submit(sess.Context(), func(ctx context.Context) {
-				var e adEvent
-				if err := json.Unmarshal(m.Value, &e); err != nil {
-					h.logger.Warn("invalid ad event", zap.Error(err))
-					sess.MarkMessage(m, "")
-					return
-				}
-				createdAt, err := time.Parse(time.RFC3339, e.CreatedAt)
-				if err != nil {
-					createdAt = time.Now()
-				}
-				if err := h.repo.SaveEvent(ctx, admysql.Event{
-					EventID: e.EventID, AdID: e.AdID, SlotID: e.SlotID,
-					UserID: e.UserID, EventType: e.EventType, CreatedAt: createdAt,
-				}); err != nil {
-					h.logger.Error("save ad event failed", zap.String("event_id", e.EventID), zap.Error(err))
-					return // 不标记，等待重投
-				}
-				sess.MarkMessage(m, "")
-			}); err != nil {
-				return err
+			if err := h.process(sess, msg); err != nil {
+				return fmt.Errorf("consume ad event: %w", err)
 			}
 		}
 	}
+}
+
+func (h *groupHandler) process(sess sarama.ConsumerGroupSession, msg *sarama.ConsumerMessage) error {
+	var e adEvent
+	if err := json.Unmarshal(msg.Value, &e); err != nil {
+		h.logger.Warn("invalid ad event, skip", zap.Error(err))
+		sess.MarkMessage(msg, "")
+		return nil
+	}
+	createdAt, err := time.Parse(time.RFC3339, e.CreatedAt)
+	if err != nil {
+		createdAt = time.Now()
+	}
+	err = retry.Do(sess.Context(), writeAttempts, writeBackoff, func(ctx context.Context) error {
+		return h.repo.SaveEvent(ctx, admysql.Event{
+			EventID: e.EventID, AdID: e.AdID, SlotID: e.SlotID,
+			UserID: e.UserID, EventType: e.EventType, CreatedAt: createdAt,
+		})
+	})
+	if err != nil {
+		if sess.Context().Err() != nil {
+			return nil
+		}
+		h.logger.Error("save ad event failed after retries",
+			zap.String("event_id", e.EventID), zap.Int("attempts", writeAttempts), zap.Error(err))
+		return err
+	}
+	sess.MarkMessage(msg, "")
+	return nil
 }
 
 func main() {
@@ -87,9 +103,6 @@ func main() {
 	}
 	defer func() { _ = repo.Close() }()
 
-	pool := workerpool.New(context.Background(), cfg.WorkerNum, cfg.WorkerQueueSize)
-	defer pool.Close()
-
 	consumerCfg := sarama.NewConfig()
 	consumerCfg.Version = sarama.V2_1_0_0
 	consumerCfg.Consumer.Offsets.Initial = sarama.OffsetNewest
@@ -100,7 +113,7 @@ func main() {
 	}
 	defer func() { _ = client.Close() }()
 
-	h := &groupHandler{repo: repo, pool: pool, logger: logger}
+	h := &groupHandler{repo: repo, logger: logger}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -119,7 +132,7 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	logger.Info("shutdown signal received, waiting for in-flight ad events")
+	logger.Info("shutdown signal received, waiting for consume loop")
 	wg.Wait()
 	logger.Info("adworker stopped")
 }

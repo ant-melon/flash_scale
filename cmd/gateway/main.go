@@ -57,6 +57,9 @@ func main() {
 	//   etcd   —— 本地学习租约注册与 Watch 发现。
 	//   static —— CI/单测直连单个实例，零依赖。
 	rpcConf := newRPCClientConf()
+	// 这里有两个行为
+	// - 启动时会等待服务可达。最多等3秒，一个orderquery都连不上，网关直接退出。在Compose里，orderquery晚启动时，网关会先失败再自动启动，直到对方就绪
+	// - 每次调用都有2秒上限。网关这边2秒超时，orderquery服务端默认也是2秒。网关的计时开始得更早，通常先超时，于是返回504
 	rpcClient := zrpc.MustNewClient(rpcConf)
 	orderClient := order.NewOrderQueryClient(rpcClient.Conn())
 	// 代理转发请求时，会在X-Forwarded-For头的末尾添加客户端IP，用于链路追踪

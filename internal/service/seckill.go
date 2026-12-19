@@ -5,13 +5,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
+
+	"flash-sale/internal/pkg/retry"
 )
 
 // MaxQuantity 是单个请求允许购买的最大数量
 const MaxQuantity = 3
+
+const (
+	sendAttempts = 3
+	sendBackoff  = 100 * time.Millisecond
+)
 
 var (
 	// ErrSoldOut 表示库存不足。
@@ -28,6 +36,7 @@ var (
 type StockStore interface {
 	SecKill(ctx context.Context, activityID, userID string, num int) (int64, error)
 	GetStock(ctx context.Context, activityID string) (int64, error)
+	Rollback(ctx context.Context, activityID, userID string, num int) error
 }
 
 // Producer 抽象消息发送，便于单元测试。
@@ -77,15 +86,25 @@ func (s *SeckillService) SecKill(ctx context.Context, activityID, userID string,
 	orderID := uuid.NewString()
 	payload := fmt.Sprintf(`{"order_id":%q,"activity_id":%q,"user_id":%q,"quantity":%d}`,
 		orderID, activityID, userID, num)
-	// 发送下单消息到Kafka
-	//TODO：扣了库存但Kafka发送失败怎么办？事务消息。常见的三种解决方法
-	// 1、先把订单写进本地数据库的一张「待发送」表，和扣库存放在同一个数据库事务里，再由后台任务发送到Kafka。
-	// 2、使用支持事务的消息系统
-	// 3、定时对比Redis的扣减记录和数据库的订单，把缺的补上
-	if err := s.producer.Send(ctx, s.topic, []byte(orderID), []byte(payload)); err != nil {
-		return "", fmt.Errorf("send order message: %w", err)
+
+	// 先重试发送。瞬时抖动（连接闪断、leader 切换）重试即可恢复，
+	// 不必动用回滚；只有重试耗尽才认为消息确实发不出去。
+	err = retry.Do(ctx, sendAttempts, sendBackoff, func(c context.Context) error {
+		return s.producer.Send(c, s.topic, []byte(orderID), []byte(payload))
+	})
+	if err == nil {
+		return orderID, nil
 	}
-	return orderID, nil
+
+	// 补偿回滚：归还库存、移除已购标记。
+	// 注意 ctx 此时可能已取消（客户端断开或超时），不能再用它做回滚，
+	// 否则回滚也会被取消，库存就真的丢了。用独立 context 保证补偿执行。
+	rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if rbErr := s.store.Rollback(rbCtx, activityID, userID, num); rbErr != nil {
+		return "", fmt.Errorf("send order message: %w; rollback failed: %v", err, rbErr)
+	}
+	return "", fmt.Errorf("send order message: %w (stock rolled back)", err)
 }
 
 // GetStock 用 singleflight 合并同一活动的并发库存查询。

@@ -15,13 +15,14 @@ import (
 // embed.FS 是虚拟文件系统，可以ReadFile读取里面的资源
 // seckill.lua必须和这个go源码放在同一个目录，否则编译报错
 //
-//go:embed seckill.lua
+//go:embed seckill.lua rollback.lua
 var luaFiles embed.FS
 
 // Repo 封装 Redis 客户端与预加载的 Lua 脚本。
 type Repo struct {
-	client *redis.Client
-	script *redis.Script // 支持预加载脚本到Redis
+	client         *redis.Client
+	script         *redis.Script // 扣库存脚本
+	rollbackScript *redis.Script // 补偿回滚脚本
 }
 
 // New 建立 Redis 连接并做连通性检查。
@@ -38,8 +39,17 @@ func New(addr, password string) (*Repo, error) {
 		_ = client.Close()
 		return nil, fmt.Errorf("ping redis: %w", err)
 	}
+	rollbackSrc, err := luaFiles.ReadFile("rollback.lua")
+	if err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("read rollback.lua: %w", err)
+	}
 	// redis.Script特性：第一层Run的时候，会自动把脚本上传到Redis，拿到sha；后续同脚本执行直接传sha，节省带宽
-	return &Repo{client: client, script: redis.NewScript(string(src))}, nil
+	return &Repo{
+		client:         client,
+		script:         redis.NewScript(string(src)),
+		rollbackScript: redis.NewScript(string(rollbackSrc)),
+	}, nil
 }
 
 // SecKill()和GetStock()实现了Service层的type StockStore interface 接口
@@ -56,6 +66,19 @@ func (r *Repo) SecKill(ctx context.Context, activityID, userID string, num int) 
 		return 0, fmt.Errorf("run seckill script: %w", err)
 	}
 	return res, nil
+}
+
+// Rollback 撤销一次成功扣减：归还库存并移除已购标记。
+// 仅用于订单消息发送失败后的补偿。脚本内部用 SISMEMBER 做闸门，
+// 用户不在集合中时返回 0，不改动库存，因此可以安全地重复调用（幂等）。
+func (r *Repo) Rollback(ctx context.Context, activityID, userID string, num int) error {
+	_, err := r.rollbackScript.Run(ctx, r.client,
+		[]string{stockKey(activityID), userKey(activityID)},
+		userID, num).Int64()
+	if err != nil {
+		return fmt.Errorf("rollback stock: %w", err)
+	}
+	return nil
 }
 
 // GetStock 查询剩余库存。

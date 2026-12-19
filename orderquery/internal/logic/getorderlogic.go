@@ -14,16 +14,16 @@ import (
 )
 
 type GetOrderLogic struct { // 一个RPC方法对应一个Logic结构体
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
-	logx.Logger
+	ctx         context.Context
+	svcCtx      *svc.ServiceContext
+	logx.Logger // 潜入日志类型，可以直接写l.Errorf
 }
 
 func NewGetOrderLogic(ctx context.Context, svcCtx *svc.ServiceContext) *GetOrderLogic {
 	return &GetOrderLogic{
 		ctx:    ctx,
 		svcCtx: svcCtx,
-		Logger: logx.WithContext(ctx),
+		Logger: logx.WithContext(ctx), // 带上下文的日志器，同一次请求的日志会带上相同的追踪标识
 	}
 }
 

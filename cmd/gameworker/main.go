@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -14,7 +15,12 @@ import (
 
 	"flash-sale/internal/game/config"
 	"flash-sale/internal/game/repository/mysql"
-	"flash-sale/internal/pkg/workerpool"
+	"flash-sale/internal/pkg/retry"
+)
+
+const (
+	writeAttempts = 3
+	writeBackoff  = 100 * time.Millisecond
 )
 
 type drawEvent struct {
@@ -31,14 +37,15 @@ type drawEvent struct {
 
 type groupHandler struct {
 	repo   *gamemysql.Repo
-	pool   *workerpool.Pool
 	logger *zap.Logger
 }
 
 func (h *groupHandler) Setup(_ sarama.ConsumerGroupSession) error   { return nil }
 func (h *groupHandler) Cleanup(_ sarama.ConsumerGroupSession) error { return nil }
 
-// ConsumeClaim 提交给 Worker Pool；只有落库成功才 MarkMessage。
+// ConsumeClaim 同步顺序处理：落库与统计都成功才标记 offset。
+// 不用 worker pool 的原因见 cmd/order/main.go：并发落库会让失败消息被后续
+// 成功的 MarkMessage 越过，造成永久丢失。并发由多分区提供。
 func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for {
 		select {
@@ -48,41 +55,53 @@ func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sara
 			if !ok {
 				return nil
 			}
-			m := msg
-			if err := h.pool.Submit(sess.Context(), func(ctx context.Context) {
-				var e drawEvent
-				if err := json.Unmarshal(m.Value, &e); err != nil {
-					h.logger.Warn("invalid draw event", zap.Error(err))
-					sess.MarkMessage(m, "")
-					return
-				}
-				created := time.Now()
-				if t, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil {
-					created = t
-				}
-				rec := gamemysql.DrawRecord{
-					DrawID: e.DrawID, PrizeSeq: e.PrizeSeq, PoolID: e.PoolID, UserID: e.UserID,
-					PrizeID: e.PrizeID, Rarity: e.Rarity,
-					PityTriggered: e.PityTriggered, Seed: e.Seed, CreatedAt: created,
-				}
-				inserted, err := h.repo.CreateDraw(ctx, rec)
-				if err != nil {
-					h.logger.Error("create draw failed", zap.String("draw_id", e.DrawID), zap.Error(err))
-					return
-				}
-				// 只有真正插入的新记录才累加统计，重投不重复计数
-				if inserted {
-					if err := h.repo.UpsertStats(ctx, rec); err != nil {
-						h.logger.Error("upsert stats failed", zap.String("draw_id", e.DrawID), zap.Error(err))
-						return // 不标记 offset，整条消息重投
-					}
-				}
-				sess.MarkMessage(m, "")
-			}); err != nil {
-				return err
+			if err := h.process(sess, msg); err != nil {
+				return fmt.Errorf("consume draw event: %w", err)
 			}
 		}
 	}
+}
+
+func (h *groupHandler) process(sess sarama.ConsumerGroupSession, msg *sarama.ConsumerMessage) error {
+	var e drawEvent
+	if err := json.Unmarshal(msg.Value, &e); err != nil {
+		h.logger.Warn("invalid draw event, skip", zap.Error(err))
+		sess.MarkMessage(msg, "")
+		return nil
+	}
+	created := time.Now()
+	if t, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil {
+		created = t
+	}
+	rec := gamemysql.DrawRecord{
+		DrawID: e.DrawID, PrizeSeq: e.PrizeSeq, PoolID: e.PoolID, UserID: e.UserID,
+		PrizeID: e.PrizeID, Rarity: e.Rarity,
+		PityTriggered: e.PityTriggered, Seed: e.Seed, CreatedAt: created,
+	}
+
+	err := retry.Do(sess.Context(), writeAttempts, writeBackoff, func(ctx context.Context) error {
+		inserted, err := h.repo.CreateDraw(ctx, rec)
+		if err != nil {
+			return err
+		}
+		// 只有真正插入的新记录才累加统计，重投不重复计数。
+		// 注意：CreateDraw 与 UpsertStats 跨表非原子，若后者失败，重投时
+		// CreateDraw 返回 inserted=false 会跳过统计 —— 这是已知限制，需事务解决。
+		if inserted {
+			return h.repo.UpsertStats(ctx, rec)
+		}
+		return nil
+	})
+	if err != nil {
+		if sess.Context().Err() != nil {
+			return nil
+		}
+		h.logger.Error("save draw failed after retries",
+			zap.String("draw_id", e.DrawID), zap.Int("attempts", writeAttempts), zap.Error(err))
+		return err
+	}
+	sess.MarkMessage(msg, "")
+	return nil
 }
 
 func main() {
@@ -99,16 +118,13 @@ func main() {
 	}
 	defer func() { _ = repo.Close() }()
 
-	pool := workerpool.New(context.Background(), cfg.WorkerNum, cfg.WorkerQueueSize)
-	defer pool.Close()
-
 	client, err := sarama.NewConsumerGroup(cfg.KafkaBrokers, cfg.ConsumerGroup, consumerConfig())
 	if err != nil {
 		logger.Fatal("new consumer group", zap.Error(err))
 	}
 	defer func() { _ = client.Close() }()
 
-	h := &groupHandler{repo: repo, pool: pool, logger: logger}
+	h := &groupHandler{repo: repo, logger: logger}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -127,7 +143,7 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	logger.Info("shutdown signal received, waiting for in-flight jobs")
+	logger.Info("shutdown signal received, waiting for consume loop")
 	wg.Wait()
 	logger.Info("gameworker stopped")
 }
