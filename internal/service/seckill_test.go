@@ -12,6 +12,7 @@ import (
 type fakeStore struct { // 假的库存存储
 	secKill  func(ctx context.Context, activityID, userID string, num int) (int64, error)
 	getStock func(ctx context.Context, activityID string) (int64, error)
+	rollback func(ctx context.Context, activityID, userID string, num int) error
 }
 
 func (f *fakeStore) SecKill(ctx context.Context, activityID, userID string, num int) (int64, error) {
@@ -20,6 +21,13 @@ func (f *fakeStore) SecKill(ctx context.Context, activityID, userID string, num 
 
 func (f *fakeStore) GetStock(ctx context.Context, activityID string) (int64, error) {
 	return f.getStock(ctx, activityID)
+}
+
+func (f *fakeStore) Rollback(ctx context.Context, activityID, userID string, num int) error {
+	if f.rollback == nil {
+		return nil
+	}
+	return f.rollback(ctx, activityID, userID, num)
 }
 
 type fakeProducer struct { // 假的消息发送
@@ -37,6 +45,7 @@ func (f *fakeProducer) Send(_ context.Context, _ string, _, value []byte) error 
 
 func TestSeckillService_SecKill(t *testing.T) {
 	var storeCalls atomic.Int64 // 记录假库存被调用了几次
+	var rollbackCalls atomic.Int64
 	tests := []struct {
 		name            string
 		quantity        int
@@ -47,6 +56,7 @@ func TestSeckillService_SecKill(t *testing.T) {
 		wantErrSubstr   string
 		wantOrder       bool
 		wantNoStoreCall bool // 为 true 时，期望不发生库存调用
+		wantRollback    bool // 消息发送失败时应触发补偿回滚
 	}{
 		{name: "success", quantity: 1, stockResult: 99, wantOrder: true},
 		{name: "sold out", quantity: 1, stockResult: -1, wantErr: ErrSoldOut},
@@ -54,16 +64,21 @@ func TestSeckillService_SecKill(t *testing.T) {
 		{name: "invalid quantity", quantity: 0, wantErrSubstr: "invalid quantity", wantNoStoreCall: true},
 		{name: "too many", quantity: MaxQuantity + 1, wantErr: ErrTooMany, wantNoStoreCall: true},
 		{name: "store failure", quantity: 1, storeErr: errors.New("redis down"), wantErrSubstr: "deduct stock"},
-		{name: "producer failure", quantity: 1, stockResult: 98, producerErr: errors.New("kafka down"), wantErrSubstr: "send order message"},
+		{name: "producer failure", quantity: 1, stockResult: 98, producerErr: errors.New("kafka down"), wantErrSubstr: "send order message", wantRollback: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			storeCalls.Store(0)
+			rollbackCalls.Store(0)
 			store := &fakeStore{
 				secKill: func(context.Context, string, string, int) (int64, error) {
 					storeCalls.Add(1)
 					return tt.stockResult, tt.storeErr
+				},
+				rollback: func(context.Context, string, string, int) error {
+					rollbackCalls.Add(1)
+					return nil
 				},
 			}
 			producer := &fakeProducer{err: tt.producerErr}
@@ -87,6 +102,12 @@ func TestSeckillService_SecKill(t *testing.T) {
 			}
 			if tt.wantNoStoreCall && storeCalls.Load() != 0 {
 				t.Fatalf("store called %d times, want 0", storeCalls.Load())
+			}
+			if tt.wantRollback && rollbackCalls.Load() != 1 {
+				t.Fatalf("rollback called %d times, want 1", rollbackCalls.Load())
+			}
+			if !tt.wantRollback && rollbackCalls.Load() != 0 {
+				t.Fatalf("rollback called %d times, want 0", rollbackCalls.Load())
 			}
 
 			if tt.wantOrder {

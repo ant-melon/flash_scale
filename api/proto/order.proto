@@ -1,5 +1,6 @@
 syntax = "proto3";
 
+// 决定了生成代码的包名，也决定了服务的全名order.OrderQuery
 package order;
 
 // 模块路径，生成的go文件会放在该路径下
@@ -18,7 +19,7 @@ message GetOrderResp {
   string user_id = 3;
   int32 quantity = 4;
   int32 status = 5;
-  string created_at = 6;
+  string created_at = 6; // 用字符串传输，服务端负责格式化
 }
 
 // 定义服务，OrderQuery是服务名

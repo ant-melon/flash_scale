@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -13,8 +14,13 @@ import (
 	"go.uber.org/zap"
 
 	"flash-sale/internal/config"
-	"flash-sale/internal/pkg/workerpool"
+	"flash-sale/internal/pkg/retry"
 	mysqlrepo "flash-sale/internal/repository/mysql"
+)
+
+const (
+	writeAttempts = 3
+	writeBackoff  = 100 * time.Millisecond
 )
 
 type orderMessage struct {
@@ -26,7 +32,6 @@ type orderMessage struct {
 
 type groupHandler struct {
 	repo   *mysqlrepo.Repo
-	pool   *workerpool.Pool
 	logger *zap.Logger
 }
 
@@ -39,56 +44,65 @@ func (h *groupHandler) Cleanup(_ sarama.ConsumerGroupSession) error { return nil
 
 // rebalance：（重平衡）消费者组新增/下线实例、分区变更，Kafka重新分配分区给给个消费者
 
-// ConsumeClaim 把消息提交到 Worker Pool；只有落库成功才标记 offset。
-// 失败时不标记，依赖消费者重投 + 数据库唯一键实现幂等。
+// ConsumeClaim 同步顺序处理每条消息：只有当前消息落库成功才标记 offset。
+//
+// 为什么不用 worker pool：
+// 旧实现把消息丢进协程池并发落库，失败的那条不标记，但后面的消息成功时会
+// MarkMessage 更大的 offset，sarama 只向前提交，失败消息就被永久跳过了。
+// Kafka 的并发来自「多分区 —— 每个分区一个 ConsumeClaim」，单分区内本就该顺序处理，
+// 才能保证 offset 与处理进度严格对齐。
+//
+// 落库失败先重试；重试耗尽则退出本轮 ConsumeClaim 并返回错误，
+// sarama 触发 rebalance，从上次提交的 offset 重放 —— 此时失败消息之前的都已标记，
+// 失败消息及之后未标记，重放安全（配合数据库唯一键幂等）。
 func (h *groupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for {
 		select {
-		// sess.Context().Done() 分区被回收（rebalance）的时候，这个ctx会取消，此时退出循环，停止消费当前分区
-		// 会话的上下文被取消时退出，触发取消的情况有两种：Kafka重新分配分区，或者程序收到退出信号
 		case <-sess.Context().Done():
 			return nil
-		// claim.Messages() 当前分配给这个消费者的分区消除channel，源源不断收到Kafka消息
 		case msg, ok := <-claim.Messages():
 			if !ok {
 				return nil
 			}
-			// 拷贝指针，m和msg指向的是同一条消息
-			m := msg
-			// 把消费任务丢进协程池，而不是直接go func()，避免goroutine泄露
-			// 好处：控制最大并发数，防止消息爆发瞬间无限创建goroutine，打满mysql连接
-			// 如果队列满了，Submit会返回error，ConsumeClaim返回error，消费者组会触发rebalance
-			if err := h.pool.Submit(sess.Context(), func(ctx context.Context) {
-				var o orderMessage
-				// 反序列化失败，属于脏消息，无法修复
-				if err := json.Unmarshal(m.Value, &o); err != nil {
-					h.logger.Warn("invalid order message", zap.Error(err))
-					// 直接MarkMessage提交offset，跳过坏消息，否则这条消息会无限重试阻塞消费
-					sess.MarkMessage(m, "")
-					return
-				}
-				// 当消息重复投递（Kafka至少一次投递），再次CreateOrder会保唯一键冲突，repo层需要捕获这个冲突，视为幂等成功
-				err := h.repo.CreateOrder(ctx, mysqlrepo.Order{
-					ID:         o.OrderID,
-					ActivityID: o.ActivityID,
-					UserID:     o.UserID,
-					Quantity:   o.Quantity,
-					Status:     1,
-					CreatedAt:  time.Now(),
-				})
-				if err != nil {
-					h.logger.Error("create order failed",
-						zap.String("order_id", o.OrderID), zap.Error(err))
-					return
-				}
-				// 告诉sarama，这条消息已经处理完成，后续消费者组会在合适时机提交offset到Kafka
-				// MarkMessage只是标记待提交，不是立刻提交offset；sarama消费者组会按配置定时批量提交offset，不是同步提交
-				sess.MarkMessage(m, "")
-			}); err != nil { // 协程池满了或者会话已结束，提交会失败，这时整个方法返回错误，客户端会重新开始一轮消费
-				return err
+			if err := h.process(sess, msg); err != nil {
+				return fmt.Errorf("consume order message: %w", err)
 			}
 		}
 	}
+}
+
+// process 处理单条消息，成功才 MarkMessage。
+func (h *groupHandler) process(sess sarama.ConsumerGroupSession, msg *sarama.ConsumerMessage) error {
+	var o orderMessage
+	if err := json.Unmarshal(msg.Value, &o); err != nil {
+		// 脏消息无法修复，跳过并标记，避免无限重试卡死整个分区
+		h.logger.Warn("invalid order message, skip", zap.Error(err))
+		sess.MarkMessage(msg, "")
+		return nil
+	}
+
+	err := retry.Do(sess.Context(), writeAttempts, writeBackoff, func(ctx context.Context) error {
+		// 重复投递时 CreateOrder 命中唯一键，repo 层当作幂等成功
+		return h.repo.CreateOrder(ctx, mysqlrepo.Order{
+			ID:         o.OrderID,
+			ActivityID: o.ActivityID,
+			UserID:     o.UserID,
+			Quantity:   o.Quantity,
+			Status:     1,
+			CreatedAt:  time.Now(),
+		})
+	})
+	if err != nil {
+		// 会话取消属于正常关闭，不再向上报错误
+		if sess.Context().Err() != nil {
+			return nil
+		}
+		h.logger.Error("create order failed after retries",
+			zap.String("order_id", o.OrderID), zap.Int("attempts", writeAttempts), zap.Error(err))
+		return err
+	}
+	sess.MarkMessage(msg, "")
+	return nil
 }
 
 func main() {
@@ -105,9 +119,6 @@ func main() {
 	}
 	defer func() { _ = repo.Close() }()
 
-	pool := workerpool.New(context.Background(), cfg.WorkerNum, cfg.WorkerQueueSize)
-	defer pool.Close()
-
 	// 创建sarama消费者组客户端，同一个消费组内的多个实例，分摊topic的分区
 	client, err := sarama.NewConsumerGroup(cfg.KafkaBrokers, cfg.ConsumerGroup, consumerConfig())
 	if err != nil {
@@ -115,7 +126,7 @@ func main() {
 	}
 	defer func() { _ = client.Close() }()
 
-	h := &groupHandler{repo: repo, pool: pool, logger: logger}
+	h := &groupHandler{repo: repo, logger: logger}
 	// 监听退出信号`SIGINT（Ctrl+C）`、`SIGTERM（k8s pod优雅删除）`，收到信号 ctx 取消。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -141,9 +152,8 @@ func main() {
 	// 收到退出信号
 	// client.Consume 感知ctx取消，退出消费循环，不再拉新消息
 	<-ctx.Done()
-	logger.Info("shutdown signal received, waiting for in-flight jobs")
-	// 等待所有消息处理完成
-	// pool.Close()会等待正在执行的订单落库任务全部跑完，才退出程序
+	logger.Info("shutdown signal received, waiting for consume loop")
+	// 同步处理：ConsumeClaim 感知 ctx 取消后会自然退出，wg 等待消费循环结束
 	wg.Wait()
 	logger.Info("order worker stopped")
 }

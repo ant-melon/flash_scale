@@ -1,4 +1,4 @@
-// Command gamegateway 提供游戏抽奖入口：限流 + zrpc 调 gameengine + 发奖事件。
+// Command gamegateway 提供游戏抽奖入口：限流 + zrpc 调 gameengine + 异步发奖事件。
 package main
 
 import (
@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +28,14 @@ import (
 	"flash-sale/internal/pkg/limiter"
 	"flash-sale/internal/pkg/observability"
 	"flash-sale/internal/pkg/response"
+	"flash-sale/internal/pkg/retry"
+)
+
+const (
+	eventQueueSize    = 1024
+	eventSendTimeout  = 2 * time.Second
+	eventSendAttempts = 3
+	eventSendBackoff  = 100 * time.Millisecond
 )
 
 type drawPayload struct {
@@ -41,16 +50,25 @@ type drawPayload struct {
 	CreatedAt     string `json:"created_at"`
 }
 
+// drawEvent 待发送的发奖消息。key 用 draw_id，保证同一批次落同一分区。
+type drawEvent struct {
+	key   []byte
+	value []byte
+}
+
 type eventProducer interface {
 	Send(ctx context.Context, topic string, key, value []byte) error
 }
 
 type gameGateway struct {
-	client   game.GameEngineClient
-	producer eventProducer
-	topic    string
-	logger   *zap.Logger
-	budget   time.Duration
+	client     game.GameEngineClient
+	producer   eventProducer
+	topic      string
+	logger     *zap.Logger
+	budget     time.Duration
+	events     chan drawEvent // 有界事件队列，解耦响应与 Kafka
+	workerCtx  context.Context
+	workerDone sync.WaitGroup
 }
 
 func main() {
@@ -72,6 +90,9 @@ func main() {
 	producerCfg.Producer.Return.Successes = true
 	producerCfg.Producer.RequiredAcks = sarama.WaitForAll
 	producerCfg.Producer.Partitioner = sarama.NewHashPartitioner
+	// SendMessage 本身不接收 context，靠 sarama 的 Producer.Timeout 兜底，
+	// 避免 Kafka 异常时单例发送永久阻塞 worker。
+	producerCfg.Producer.Timeout = eventSendTimeout
 	producer, err := sarama.NewSyncProducer(cfg.KafkaBrokers, producerCfg)
 	if err != nil {
 		logger.Fatal("connect kafka", zap.Error(err))
@@ -79,10 +100,14 @@ func main() {
 	defer func() { _ = producer.Close() }()
 	kafkaProducer := &saramaAdapter{p: producer}
 
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	gw := &gameGateway{
 		client: gameClient, producer: kafkaProducer, topic: cfg.DrawTopic,
 		logger: logger, budget: 80 * time.Millisecond,
+		events: make(chan drawEvent, eventQueueSize), workerCtx: workerCtx,
 	}
+	gw.workerDone.Add(1)
+	go gw.runEventWorker()
 
 	lim := limiter.NewIPLimiter(rate.Limit(cfg.RateLimit), cfg.Burst, time.Minute)
 	defer lim.Close()
@@ -125,7 +150,50 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("graceful shutdown failed", zap.Error(err))
 	}
+
+	// 先停 HTTP（不再有新事件入队），再关闭队列让 worker 把已入队的事件发完。
+	close(gw.events)
+	drained := make(chan struct{})
+	go func() { gw.workerDone.Wait(); close(drained) }()
+	select {
+	case <-drained:
+		logger.Info("draw events drained")
+	case <-time.After(cfg.ShutdownTimeout):
+		// 超过关闭预算仍排不空，强制取消重试，避免优雅关闭无限期卡住。
+		workerCancel()
+		<-drained
+		logger.Warn("draw events drain timeout, forced stop")
+	}
 	logger.Info("gamegateway stopped")
+}
+
+// runEventWorker 单协程消费事件队列，串行发送。
+// 用单 worker 的好处：与 Kafka 分区内有序、便于控制发送速率；
+// 吞吐量由批量抽奖的事件数决定，发送失败不会阻塞 HTTP 响应。
+func (g *gameGateway) runEventWorker() {
+	defer g.workerDone.Done()
+	for ev := range g.events {
+		g.emitWithRetry(ev)
+	}
+}
+
+// emitWithRetry 带超时 + 有限重试地发送单条事件。
+// 每次尝试都用独立的带超时 context；saramaAdapter 在发送前检查 ctx，
+// Producer.Timeout 限制单次 SendMessage 的最长阻塞时间。
+func (g *gameGateway) emitWithRetry(ev drawEvent) {
+	err := retry.Do(g.workerCtx, eventSendAttempts, eventSendBackoff, func(ctx context.Context) error {
+		sendCtx, cancel := context.WithTimeout(ctx, eventSendTimeout)
+		defer cancel()
+		return g.producer.Send(sendCtx, g.topic, ev.key, ev.value)
+	})
+	if err != nil {
+		// 重试耗尽仍失败：打印完整 payload，便于补偿任务或人工重放。
+		// 彻底解决需「事务发件箱 outbox」落库后异步投递，这里保留学习级简化。
+		g.logger.Error("emit draw event failed after retries",
+			zap.String("draw_id", string(ev.key)),
+			zap.String("payload", string(ev.value)),
+			zap.Error(err))
+	}
 }
 
 type drawRequest struct {
@@ -161,7 +229,8 @@ func (g *gameGateway) draw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 逐个结果异步发奖事件（Kafka）。落库由 gameworker 完成。
+	// 抽奖结果已由 engine 落进 Redis，这里只负责把发奖事件入队，
+	// 由后台 worker 异步投递 Kafka，不阻塞响应。
 	now := time.Now().UTC().Format(time.RFC3339)
 	for i, res := range resp.GetResults() {
 		payload := drawPayload{
@@ -170,10 +239,17 @@ func (g *gameGateway) draw(w http.ResponseWriter, r *http.Request) {
 			PrizeID: res.GetPrize().GetPrizeId(), Rarity: res.GetPrize().GetRarity(),
 			PityTriggered: res.GetPityTriggered(), Seed: resp.GetSeed(), CreatedAt: now,
 		}
-		raw, _ := json.Marshal(payload)
-		// 用 draw_id 作 key，保证同一批次落同一分区；失败不阻塞响应（异步语义）
-		if err := g.producer.Send(context.Background(), g.topic, []byte(resp.GetDrawId()), raw); err != nil {
-			g.logger.Warn("emit draw event failed", zap.String("draw_id", resp.GetDrawId()), zap.Error(err))
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			g.logger.Error("marshal draw event failed", zap.String("draw_id", resp.GetDrawId()), zap.Error(err))
+			continue
+		}
+		select {
+		case g.events <- drawEvent{key: []byte(resp.GetDrawId()), value: raw}:
+		default:
+			// 队列满：打印完整 payload，避免静默丢失（可据此人工/补偿重放）。
+			g.logger.Error("draw event queue full, event dropped",
+				zap.String("draw_id", resp.GetDrawId()), zap.String("payload", string(raw)))
 		}
 	}
 
